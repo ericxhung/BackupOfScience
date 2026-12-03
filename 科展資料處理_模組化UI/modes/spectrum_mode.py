@@ -3,8 +3,9 @@
 把「光譜校正工具」做成主程式的一個模式：主頁會多一個「🌈 光譜校正」按鈕。
 流程：1 裁切（一條線） -> 2 對圖（樣本當底圖） -> 3 比對與校正 -> 4 輸出
 必要套件：numpy、matplotlib、Pillow　選用套件：pillow-heif（直接讀 iPad 的 HEIC）
-視窗、主題、介面大小、高 DPI 都由 main.py 處理；本檔只負責光譜校正的畫面與運算。
-設定檔：SpectrumSetting.json（放在主程式資料夾，不能寫入時改放使用者資料夾）
+視窗、主題、介面大小、高 DPI 都由 ui_core（AppShell）處理；本檔只負責光譜校正的畫面與運算。
+設定檔：SpectrumSetting.json（用 ui_core 的 load_json / save_json，放在 app_dir()：
+        一般執行＝目前工作資料夾，打包成 exe＝exe 旁邊）
 """
 import os
 import json
@@ -33,7 +34,7 @@ import matplotlib
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
-from modes.base import Mode
+from ui_core import Mode, add_home_button, app_dir, load_json, save_json
 
 _CanvasBase = tk.Canvas
 # 中文字體（matplotlib 圖表的中文才不會變成方框）；依序找系統上有的
@@ -422,34 +423,15 @@ PARAM_VARS = ["var_sens", "var_tol", "var_dpi", "var_mode", "var_degamma", "var_
               "var_label", "var_hand", "var_snap", "var_drag", "var_alpha", "var_refs"]
 
 
-def _settings_candidates():
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))     # 主程式資料夾
-    return [os.path.join(here, SETTINGS_NAME), os.path.join(os.path.expanduser("~"), SETTINGS_NAME)]
-
-
 def load_settings():
-    """讀 SpectrumSetting.json（先找程式旁邊，再找使用者資料夾）。回傳 (內容, 路徑)；沒有就回傳空設定"""
-    for q in _settings_candidates():
-        try:
-            with open(q, "r", encoding="utf-8") as fh:
-                d = json.load(fh)
-            if isinstance(d, dict):
-                return d, q
-        except Exception:
-            continue
-    return {}, _settings_candidates()[0]
+    """讀 SpectrumSetting.json（ui_core.load_json）。回傳 (內容, 路徑)；沒有或壞掉就回傳空設定"""
+    d = load_json(SETTINGS_NAME, {})
+    return (d if isinstance(d, dict) else {}), os.path.join(app_dir(), SETTINGS_NAME)
 
 
-def save_settings(data, path):
-    """寫入設定檔；程式資料夾不能寫（例如裝在 Program Files）就改寫到使用者資料夾。回傳實際路徑或 None"""
-    for q in [path] + [c for c in _settings_candidates() if c != path]:
-        try:
-            with open(q, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=2)
-            return q
-        except Exception:
-            continue
-    return None
+def save_settings(data, path=None):
+    """寫入 SpectrumSetting.json（ui_core.save_json）。回傳實際路徑，失敗回傳 None"""
+    return os.path.join(app_dir(), SETTINGS_NAME) if save_json(SETTINGS_NAME, data, indent=2) else None
 
 
 def ref_band_rows(img):
@@ -513,6 +495,10 @@ def debounce_mpl(canvas, ms=120):
         w.bind("<Configure>", handler)
     except Exception:
         pass
+
+
+# 匯出／匯入設定 JSON 會處理的全部介面變數
+ALL_VARS = list(PARAM_VARS) + ["var_width", "var_shear", "var_gain", "var_center", "var_span"]
 
 
 def _cancel_after(cv, e):
@@ -971,7 +957,7 @@ class AlignView(_CanvasBase):
 
     def start_pick(self):
         if self.app.prof is None:
-            messagebox.showinfo("提示", "請先在第 1 頁開啟照片並設好裁切線。")
+            messagebox.showinfo("提示", "請先在第 1 頁開啟照片並設好裁切線。", parent=self.app.app)
             return
         if self.pick:
             self.cancel_pick()
@@ -1029,13 +1015,13 @@ class AlignView(_CanvasBase):
         self.configure(cursor="crosshair")
         L = max(1, len(a.prof) - 1)
         if abs(u2 - u1) < 5 or abs(l2 - l1) < 1.0:
-            messagebox.showwarning("兩點對齊", "兩個點太近了，請選距離遠一點的兩點。")
+            messagebox.showwarning("兩點對齊", "兩個點太近了，請選距離遠一點的兩點。", parent=self.app.app)
             a.status.set("兩點對齊已取消（點太近）。")
             return
         span = (l2 - l1) * L / (u2 - u1)
         if span <= 0:
             messagebox.showwarning("兩點對齊", "兩個點的左右順序和底圖相反（光譜方向相反）。請檢查點的順序，"
-                                               "或回第 1 頁按「⇄ 反向」。")
+                                               "或回第 1 頁按「⇄ 反向」。", parent=self.app.app)
             a.status.set("兩點對齊已取消（方向相反）。")
             return
         lam0 = l1 - span * u1 / L
@@ -1259,9 +1245,11 @@ class SpectrumMode(Mode):
         ttk.Label(self.page, textvariable=self.status, anchor="w", relief="sunken").pack(side="bottom", fill="x")
         ub = ttk.Frame(self.page)
         ub.pack(side="top", fill="x")
-        ttk.Button(ub, text="返回主選單", command=self.go_home).pack(side="left", padx=6, pady=2)
+        add_home_button(ub, app, side="left", padx=6, pady=2)
         ttk.Button(ub, text="匯出全部設定 (JSON)", command=self.export_all_settings).pack(side="left", padx=6, pady=2)
-        ttk.Label(ub, text="（介面大小、主題請在主選單調整）", style="Hint.TLabel").pack(side="left", padx=8)
+        ttk.Button(ub, text="匯入設定 (JSON)", command=self.import_all_settings).pack(side="left", padx=2, pady=2)
+        where = "主選單" if getattr(app, "has_home", True) else "上方「檢視」選單"
+        ttk.Label(ub, text=f"（介面大小、主題請在{where}調整）", style="Hint.TLabel").pack(side="left", padx=8)
         self.nb = ttk.Notebook(self.page)
         self.nb.pack(fill="both", expand=True)
         self._build1()
@@ -1282,10 +1270,6 @@ class SpectrumMode(Mode):
                     getattr(self, name).trace_add("write", lambda *a: self._queue_save())
                 except Exception:
                     pass
-
-    def go_home(self):
-        self.save_settings_now()
-        self.app.show_main_home()
 
     def _on_page_destroy(self, e):
         if e.widget is not self.page:
@@ -1440,16 +1424,16 @@ class SpectrumMode(Mode):
     def auto_align_base(self):
         """偵測底圖色條裡的亮線，和我的亮線自動配對、算出縮放與平移"""
         if not self.compute_profile():
-            messagebox.showinfo("提示", "請先在第 1 頁開啟照片並設好裁切線。")
+            messagebox.showinfo("提示", "請先在第 1 頁開啟照片並設好裁切線。", parent=self.app)
             return
         if self.ref_img is None or not self.ref_map:
-            messagebox.showinfo("提示", "請先載入底圖並校準橫軸（按「載入參考圖」）。")
+            messagebox.showinfo("提示", "請先載入底圖並校準橫軸（按「載入參考圖」）。", parent=self.app)
             return
         self.update_base_peaks()
         blam = np.sort(self.base_pk_lam)
         if len(self.pk_x) < 3 or len(blam) < 3:
             messagebox.showinfo("提示", f"偵測到的亮線不夠（我的 {len(self.pk_x)} 條、底圖 {len(blam)} 條），"
-                                        "無法自動對齊。可調整「峰值靈敏度」。")
+                                        "無法自動對齊。可調整「峰值靈敏度」。", parent=self.app)
             self.align.schedule()
             return
         self.status.set("自動偵測對齊中……")
@@ -1506,7 +1490,7 @@ class SpectrumMode(Mode):
             hint = ""
             if p.lower().endswith((".heic", ".heif")) and not HEIF_OK:
                 hint = "\n\n這是 HEIC 檔：請 pip install pillow-heif，或把 iPad 相機格式改成「最相容」(JPEG)。"
-            messagebox.showerror("開啟失敗", f"{e}{hint}")
+            messagebox.showerror("開啟失敗", f"{e}{hint}", parent=self.app)
             return None
 
     def basis(self):
@@ -1587,7 +1571,7 @@ class SpectrumMode(Mode):
         self.auto_detect()
 
     def open_neon(self):
-        p = filedialog.askopenfilename(title="選擇氖燈照片", filetypes=IMG_TYPES, initialdir=self._d("photo"))
+        p = filedialog.askopenfilename(title="選擇氖燈照片", filetypes=IMG_TYPES, initialdir=self._d("photo"), parent=self.app)
         if p:
             self._rem("photo", p)
             self.load_neon_path(p)
@@ -1623,16 +1607,16 @@ class SpectrumMode(Mode):
         if img is None:
             return
         if img.shape != self.photos[0]["img"].shape:
-            messagebox.showwarning("尺寸不同", f"{os.path.basename(p)} 的尺寸和氖燈照片不同，無法共用同一條線，已略過。")
+            messagebox.showwarning("尺寸不同", f"{os.path.basename(p)} 的尺寸和氖燈照片不同，無法共用同一條線，已略過。", parent=self.app)
             return
         self.photos.append({"name": os.path.splitext(os.path.basename(p))[0], "path": p, "img": img,
                             "gain": self.auto_gain(img)})
 
     def add_samples(self):
         if not self.photos:
-            messagebox.showinfo("提示", "請先開啟氖燈照片。")
+            messagebox.showinfo("提示", "請先開啟氖燈照片。", parent=self.app)
             return
-        ps = filedialog.askopenfilenames(title="選擇其他光譜照片（可多選）", filetypes=IMG_TYPES, initialdir=self._d("photo"))
+        ps = filedialog.askopenfilenames(title="選擇其他光譜照片（可多選）", filetypes=IMG_TYPES, initialdir=self._d("photo"), parent=self.app)
         if ps:
             self._rem("photo", ps[0])
         for p in ps:
@@ -1644,12 +1628,12 @@ class SpectrumMode(Mode):
 
     def auto_detect(self):
         if not self.photos:
-            messagebox.showinfo("提示", "請先開啟氖燈照片。")
+            messagebox.showinfo("提示", "請先開啟氖燈照片。", parent=self.app)
             return
         try:
             p0, p1, wsup, res = auto_line_multi([ph["img"] for ph in self.photos])
         except ValueError as e:
-            messagebox.showwarning("自動偵測", str(e))
+            messagebox.showwarning("自動偵測", str(e), parent=self.app)
             return
         sts = []
         for ph in self.photos:      # 每張各自正規化後疊在一起判斷方向，避免亮的照片蓋過暗的氖燈
@@ -1671,7 +1655,7 @@ class SpectrumMode(Mode):
         if self.p0 is None:
             return
         if self.cur_width() < 3:
-            messagebox.showinfo("提示", "寬度為 1（單線）時不需要斜率修正。要用的話請先把寬度調到 3 以上。")
+            messagebox.showinfo("提示", "寬度為 1（單線）時不需要斜率修正。要用的話請先把寬度調到 3 以上。", parent=self.app)
             return
         self.var_shear.set(round(auto_shear(self.photos[0]["img"], self.p0, self.p1, self.cur_width()), 2))
         self.on_geom()
@@ -1965,12 +1949,12 @@ class SpectrumMode(Mode):
                 try:
                     out.append(float(tok))
                 except ValueError:
-                    messagebox.showwarning("參考波長", f"「{tok}」不是數字，已略過。")
+                    messagebox.showwarning("參考波長", f"「{tok}」不是數字，已略過。", parent=self.app)
         return sorted(set(out))
 
     def load_reference(self):
         p = filedialog.askopenfilename(title="選擇網路上的氖燈參考圖（樣本）", filetypes=IMG_TYPES,
-                                       initialdir=self._d("ref") or self._d("photo"))
+                                       initialdir=self._d("ref") or self._d("photo"), parent=self.app)
         if not p:
             return
         self.load_reference_path(p)
@@ -1979,7 +1963,7 @@ class SpectrumMode(Mode):
         try:
             self.ref_img = np.asarray(Image.open(p).convert("RGB"))
         except Exception as e:
-            messagebox.showerror("開啟失敗", str(e))
+            messagebox.showerror("開啟失敗", str(e), parent=self.app)
             return
         self.ref_map = None
         self.ref_points = []
@@ -1997,7 +1981,7 @@ class SpectrumMode(Mode):
             return
         top = tk.Toplevel(self.root)
         top.title("校準參考圖橫軸")
-        top.geometry(f"{int(1250 * self.k)}x{int(700 * self.k)}")
+        self.app.center_dialog(top, 1250, 700)
         ttk.Label(top, text="在圖上點「已知波長」的亮線位置（至少 2 個，建議 4 個以上、分散在左右兩端和中間）。"
                             "滾輪放大、右鍵拖曳平移，放大後再點最準；每點一下會問你波長。點錯可按「復原上一點」。"
                             ).pack(anchor="w", padx=6, pady=4)
@@ -2113,11 +2097,11 @@ class SpectrumMode(Mode):
 
     def do_coarse(self):
         if not self.compute_profile():
-            messagebox.showinfo("提示", "請先在第 1 頁開啟照片並設好裁切線。")
+            messagebox.showinfo("提示", "請先在第 1 頁開啟照片並設好裁切線。", parent=self.app)
             return
         refs = self.get_refs()
         if len(self.pk_x) < 3 or len(refs) < 3:
-            messagebox.showinfo("提示", "偵測到的亮線或參考波長少於 3 個，無法自動粗對。")
+            messagebox.showinfo("提示", "偵測到的亮線或參考波長少於 3 個，無法自動粗對。", parent=self.app)
             return
         self.status.set("自動粗對中……")
         self.root.update_idletasks()
@@ -2178,7 +2162,7 @@ class SpectrumMode(Mode):
             return
         refs = self.get_refs()
         if not refs:
-            messagebox.showinfo("提示", "參考波長清單是空的。")
+            messagebox.showinfo("提示", "參考波長清單是空的。", parent=self.app)
             return
         rough = self.lam_final(self.pk_x)
         idx = match_peaks(rough, refs, fget(self.var_tol, 1.5))
@@ -2202,7 +2186,7 @@ class SpectrumMode(Mode):
         try:
             self.pk_ref[i] = float(v) if v else None
         except ValueError:
-            messagebox.showwarning("輸入錯誤", "請輸入數字。")
+            messagebox.showwarning("輸入錯誤", "請輸入數字。", parent=self.app)
             return
         self.coef = None
         self.refresh_table()
@@ -2225,7 +2209,7 @@ class SpectrumMode(Mode):
         idx = [i for i, r in enumerate(self.pk_ref) if r is not None]
         deg = int(self.var_deg.get())
         if len(idx) < deg + 2:
-            messagebox.showwarning("點數不足", f"{deg} 階擬合至少要 {deg + 2} 個已比對的峰（目前 {len(idx)} 個）。")
+            messagebox.showwarning("點數不足", f"{deg} 階擬合至少要 {deg + 2} 個已比對的峰（目前 {len(idx)} 個）。", parent=self.app)
             return
         xs = self.pk_x[idx]
         ls = np.array([self.pk_ref[i] for i in idx], float)
@@ -2304,7 +2288,7 @@ class SpectrumMode(Mode):
 
     def _need_calib(self):
         if self.coef is None or not self.strips:
-            messagebox.showinfo("提示", "請先在第 3 頁完成「計算校正」。")
+            messagebox.showinfo("提示", "請先在第 3 頁完成「計算校正」。", parent=self.app)
             return False
         return True
 
@@ -2312,7 +2296,7 @@ class SpectrumMode(Mode):
         if not self._need_calib():
             return
         self.draw_output()
-        p = filedialog.asksaveasfilename(defaultextension=".png", filetypes=[("PNG", "*.png")], initialdir=self._d("out"))
+        p = filedialog.asksaveasfilename(defaultextension=".png", filetypes=[("PNG", "*.png")], initialdir=self._d("out"), parent=self.app)
         self._rem("out", p)
         if p:
             self.fig4.savefig(p, dpi=int(fget(self.var_dpi, 300)))
@@ -2321,7 +2305,7 @@ class SpectrumMode(Mode):
     def save_csv(self):
         if not self._need_calib():
             return
-        p = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")], initialdir=self._d("out"))
+        p = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")], initialdir=self._d("out"), parent=self.app)
         self._rem("out", p)
         if not p:
             return
@@ -2337,9 +2321,8 @@ class SpectrumMode(Mode):
         """把目前所有設定一次匯出成 JSON：參數、裁切線、照片清單、底圖與橫軸校準（含點）、
         參考波長、偵測到的峰與配對、校正結果。（照片本身不會放進去，只記路徑）"""
         import datetime
-        allv = list(PARAM_VARS) + ["var_width", "var_shear", "var_gain", "var_center", "var_span"]
         params = {}
-        for name in dict.fromkeys(allv):
+        for name in dict.fromkeys(ALL_VARS):
             try:
                 params[name] = getattr(self, name).get()
             except Exception:
@@ -2382,10 +2365,156 @@ class SpectrumMode(Mode):
             return
         self.status.set(f"已匯出全部設定：{p}")
 
+    def import_all_settings(self):
+        """讀回「匯出全部設定」產生的 JSON，還原：參數、照片、裁切線、底圖與橫軸校準、峰值與配對、校正結果。
+        照片與底圖只記路徑，檔案找不到的會略過並提醒。"""
+        p = filedialog.askopenfilename(title="匯入設定", filetypes=[("JSON", "*.json"), ("全部檔案", "*.*")],
+                                       initialdir=self._d("out"), parent=self.app)
+        if not p:
+            return
+        self._rem("out", p)
+        try:
+            with open(p, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as e:
+            messagebox.showerror("匯入失敗", f"讀不了這個檔案：{e}", parent=self.app)
+            return
+        if not isinstance(data, dict) or "format_version" not in data or not isinstance(data.get("parameters"), dict):
+            messagebox.showerror("匯入失敗", "這不是用「匯出全部設定」產生的檔案。\n（第 4 頁的「存校正記錄 JSON」格式不同，不能匯入。）", parent=self.app)
+            return
+        if self.photos and not messagebox.askyesno(
+                "匯入設定", "匯入會取代目前的照片、裁切線、底圖、峰值與校正結果。\n要繼續嗎？", parent=self.app):
+            return
+        warns = []
+        try:
+            # ---- 參數 ----
+            params = data["parameters"]
+            for name in dict.fromkeys(ALL_VARS):
+                if name in params:
+                    try:
+                        getattr(self, name).set(params[name])
+                    except Exception:
+                        warns.append(f"參數 {name} 的值無法套用，已略過。")
+            self.refs_cache = self._parse_refs(self.var_refs.get())
+
+            # ---- 照片（第 1 張必須找得到，因為它是氖燈，校正靠它）----
+            ph_list = data.get("photos") if isinstance(data.get("photos"), list) else []
+            new_photos = []
+            if ph_list:
+                first = ph_list[0] if isinstance(ph_list[0], dict) else {}
+                if not first.get("path") or not os.path.isfile(str(first.get("path"))):
+                    warns.append(f"找不到氖燈照片：{first.get('path')}。照片、裁切線、峰值沒有匯入（目前的照片保持不變）。")
+                else:
+                    for e in ph_list:
+                        path = e.get("path") if isinstance(e, dict) else None
+                        if not path or not os.path.isfile(str(path)):
+                            warns.append(f"找不到照片：{path}（已略過）")
+                            continue
+                        img = self.try_load(path)
+                        if img is None:
+                            continue
+                        if new_photos and img.shape != new_photos[0]["img"].shape:
+                            warns.append(f"{os.path.basename(path)} 的尺寸和氖燈照片不同（已略過）")
+                            continue
+                        g = e.get("display_gain")
+                        new_photos.append({"name": e.get("name") or os.path.splitext(os.path.basename(path))[0],
+                                           "path": path, "img": img,
+                                           "gain": float(g) if isinstance(g, (int, float)) else self.auto_gain(img)})
+                    if new_photos and new_photos[0]["path"] != first.get("path"):
+                        new_photos = []
+                        warns.append("氖燈照片讀取失敗，照片與裁切線沒有匯入。")
+            if new_photos:
+                self.photos = new_photos
+                self.strips = []
+                self.prof = None
+                self.coef = None
+                self.calib = None
+                self.pk_x, self.pk_h, self.pk_ref = np.array([]), np.array([]), []
+                self.prof_dirty = True
+                self.init_scale = "var_span" not in params        # 有存對齊範圍就照存的，不要重設
+                vi = data.get("viewing_photo_index")
+                self.view_idx = vi if isinstance(vi, int) and 0 <= vi < len(self.photos) else 0
+                line = data.get("line")
+                if isinstance(line, dict):
+                    try:
+                        self.p0 = np.array(line["p0"], float)
+                        self.p1 = np.array(line["p1"], float)
+                    except Exception:
+                        self.p0 = self.p1 = None
+                        warns.append("裁切線資料不完整，沒有匯入。")
+                else:
+                    self.p0 = self.p1 = None
+
+            # ---- 底圖與橫軸校準 ----
+            ref = data.get("reference") if isinstance(data.get("reference"), dict) else {}
+            rp = ref.get("path")
+            if rp:
+                if not os.path.isfile(str(rp)):
+                    warns.append(f"找不到底圖：{rp}（目前的底圖保持不變）")
+                else:
+                    try:
+                        self.ref_img = np.asarray(Image.open(rp).convert("RGB"))
+                    except Exception as e:
+                        self.ref_img = None
+                        warns.append(f"底圖讀取失敗：{e}")
+                    if self.ref_img is not None:
+                        self.ref_path = rp
+                        self._rem("ref", rp)
+                        self.ref_map = None
+                        self.ref_points = []
+                        m, sz = ref.get("axis_map_x1_l1_x2_l2"), ref.get("size")
+                        same = (not sz) or (isinstance(sz, list) and len(sz) == 2 and
+                                            (int(sz[0]), int(sz[1])) == (self.ref_img.shape[1], self.ref_img.shape[0]))
+                        if isinstance(m, list) and len(m) == 4 and same:
+                            self.ref_map = tuple(float(v) for v in m)
+                            self.ref_points = [tuple(float(v) for v in q) for q in (ref.get("calibration_points_x_y_nm") or [])
+                                               if isinstance(q, list) and len(q) == 3]
+                        elif m:
+                            warns.append("底圖的尺寸和匯出時不同，橫軸校準沒有匯入，請在第 2 頁重新校準。")
+            self.update_base_peaks()
+
+            # ---- 重建畫面 ----
+            if new_photos:
+                ph = self.photos[self.view_idx]
+                self.var_gain.set(ph.get("gain", 1.0))
+                self.view.set_image(ph["img"], fget(self.var_gain, 1.0), bright=True, fit=True)
+                self.update_view_list()
+                if self.p0 is not None:
+                    self.focus_line()
+                    self.refresh_strips()
+                if self.compute_profile(force=True):
+                    pk = data.get("peaks")
+                    if isinstance(pk, list) and pk:                     # 直接還原存下來的峰與配對（含手動刪除、手動指定）
+                        try:
+                            xs = [float(q["x_px"]) for q in pk]
+                            if all(-1 <= x <= len(self.prof) for x in xs):
+                                self.pk_x = np.array(xs)
+                                self.pk_h = np.array([float(q["height"]) for q in pk])
+                                self.pk_ref = [None if q.get("matched_nm") is None else float(q["matched_nm"]) for q in pk]
+                        except Exception:
+                            warns.append("峰值資料無法還原，已改用重新偵測的結果。")
+                    cal = data.get("calibration")
+                    if isinstance(cal, dict) and isinstance(cal.get("coef_highest_first"), list):
+                        self.coef = np.array(cal["coef_highest_first"], float)
+                        self.calib = cal
+                        n_match = sum(r is not None for r in self.pk_ref)
+                        if n_match >= int(self.var_deg.get()) + 2:
+                            self.calc_calib()                         # 用還原的配對重新擬合，並更新表格與殘差圖
+                    self.refresh_table()
+            self.align.dirty = True
+            self.align.schedule()
+            self.save_settings_now()
+        except Exception as e:
+            messagebox.showerror("匯入失敗", f"匯入途中出錯：{type(e).__name__}: {e}", parent=self.app)
+            return
+        self.status.set(f"已匯入設定：{p}" + (f"　（有 {len(warns)} 項提醒）" if warns else ""))
+        if warns:
+            messagebox.showwarning("匯入完成，但有些項目沒有還原", "\n".join(warns[:10]), parent=self.app)
+
     def save_json(self):
         if not self._need_calib():
             return
-        p = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON", "*.json")], initialdir=self._d("out"))
+        p = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON", "*.json")], initialdir=self._d("out"), parent=self.app)
         self._rem("out", p)
         if not p:
             return
@@ -2404,7 +2533,7 @@ class SpectrumMode(Mode):
         idx = self.nb.index("current")
         if idx >= 1:
             if not self.strips:
-                messagebox.showinfo("提示", "請先在第 1 頁開啟照片，並設好裁切線。")
+                messagebox.showinfo("提示", "請先在第 1 頁開啟照片，並設好裁切線。", parent=self.app)
                 self.nb.select(0)
                 return
             self.compute_profile()
