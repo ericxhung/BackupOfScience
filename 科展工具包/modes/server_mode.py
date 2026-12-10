@@ -38,6 +38,7 @@ LOCK_SECONDS = 60  # 鎖定秒數
 APPROVAL_TIMEOUT = 120  # 手動審核等多久沒回應就自動拒絕（秒）
 LOG_FILE_NAME = "server_log.log"  # log 存檔名稱（不跟別的模式撞名）
 SYSTEM_SOURCE = "系統"  # log 裡「不是來自網路的事件」顯示的來源
+QR_BOX = 150  # QR Code 方塊的大小（像素，會依縮放換算）
 # ==================
 
 
@@ -99,6 +100,262 @@ def fmt_speed(bps):
   return fmt_size(bps) + "/s"
 
 
+# ===== QR Code 產生器（自己寫的，不需要安裝任何套件）=====
+# 只支援：位元組模式、容錯等級 M、版本 1～10（網址很短，夠用了）
+_QR_ECC_PER_BLOCK = (None, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26)  # 每區塊的糾錯碼字數
+_QR_NUM_BLOCKS = (None, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5)  # 區塊數
+_QR_MAX_VERSION = 10
+
+
+def _qr_raw_modules(ver):
+  r = (16 * ver + 128) * ver + 64
+  if ver >= 2:
+    n = ver // 7 + 2
+    r -= (25 * n - 10) * n - 55
+    if ver >= 7:
+      r -= 36
+  return r
+
+
+def _qr_mul(x, y):
+  """在 GF(256) 裡做乘法（QR Code 的糾錯碼用）。"""
+  z = 0
+  for i in reversed(range(8)):
+    z = (z << 1) ^ ((z >> 7) * 0x11D)
+    z ^= ((y >> i) & 1) * x
+  return z
+
+
+def _qr_rs_divisor(degree):
+  result = [0] * (degree - 1) + [1]
+  root = 1
+  for _ in range(degree):
+    for j in range(degree):
+      result[j] = _qr_mul(result[j], root)
+      if j + 1 < degree:
+        result[j] ^= result[j + 1]
+    root = _qr_mul(root, 2)
+  return result
+
+
+def _qr_rs_remainder(data, divisor):
+  result = [0] * len(divisor)
+  for b in data:
+    factor = b ^ result.pop(0)
+    result.append(0)
+    for i, c in enumerate(divisor):
+      result[i] ^= _qr_mul(c, factor)
+  return result
+
+
+def _qr_draw_format(mods, size, mask):
+  """畫「格式資訊」（容錯等級 M ＋ 遮罩編號）。"""
+  data = (0 << 3) | mask  # 容錯等級 M 的代碼是 0
+  rem = data
+  for _ in range(10):
+    rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+  bits = ((data << 10) | rem) ^ 0x5412
+
+  def bit(i):
+    return ((bits >> i) & 1) != 0
+
+  for i in range(0, 6):
+    mods[i][8] = bit(i)
+  mods[7][8] = bit(6)
+  mods[8][8] = bit(7)
+  mods[8][7] = bit(8)
+  for i in range(9, 15):
+    mods[8][14 - i] = bit(i)
+  for i in range(0, 8):
+    mods[8][size - 1 - i] = bit(i)
+  for i in range(8, 15):
+    mods[size - 15 + i][8] = bit(i)
+  mods[size - 8][8] = True  # 固定的一個黑點
+
+
+def _qr_penalty(m, size):
+  """算遮罩的「難掃分數」，越低越好。"""
+  score = 0
+  lines = [row for row in m] + [[m[y][x] for y in range(size)] for x in range(size)]
+  for line in lines:
+    run = 1
+    for i in range(1, size):
+      if line[i] == line[i - 1]:
+        run += 1
+        if run == 5:
+          score += 3
+        elif run > 5:
+          score += 1
+      else:
+        run = 1
+    s = "".join("1" if v else "0" for v in line)
+    for pat in ("00001011101", "10111010000"):
+      start = s.find(pat)
+      while start != -1:
+        score += 40
+        start = s.find(pat, start + 1)
+  for y in range(size - 1):
+    for x in range(size - 1):
+      if m[y][x] == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]:
+        score += 3
+  dark = sum(sum(1 for v in row if v) for row in m)
+  total = size * size
+  k = (abs(dark * 20 - total * 10) + total - 1) // total - 1
+  score += max(k, 0) * 10
+  return score
+
+
+def make_qr(text, mask=None):
+  """把文字變成 QR Code，回傳二維串列 m[列][欄]（True＝黑）。mask 不填就自動挑最好的。"""
+  data = text.encode("utf-8")
+
+  # 1. 找最小的版本放得下
+  for ver in range(1, _QR_MAX_VERSION + 1):
+    n_blocks = _QR_NUM_BLOCKS[ver]
+    ecc_len = _QR_ECC_PER_BLOCK[ver]
+    raw_cw = _qr_raw_modules(ver) // 8
+    data_cw = raw_cw - ecc_len * n_blocks
+    cc_bits = 8 if ver <= 9 else 16
+    if 4 + cc_bits + 8 * len(data) <= data_cw * 8:
+      break
+  else:
+    raise ValueError("網址太長，無法產生 QR Code")
+
+  # 2. 資料變成位元，補結尾與填充
+  bits = []
+
+  def put(val, n):
+    bits.extend((val >> i) & 1 for i in reversed(range(n)))
+
+  put(0b0100, 4)  # 位元組模式
+  put(len(data), cc_bits)
+  for b in data:
+    put(b, 8)
+  put(0, min(4, data_cw * 8 - len(bits)))
+  put(0, -len(bits) % 8)
+  pad = 0xEC
+  while len(bits) < data_cw * 8:
+    put(pad, 8)
+    pad ^= 0xEC ^ 0x11
+  codewords = [
+      sum(bit << (7 - i) for i, bit in enumerate(bits[k:k + 8]))
+      for k in range(0, len(bits), 8)
+  ]
+
+  # 3. 分區塊、算糾錯碼、交錯排列
+  n_short = n_blocks - raw_cw % n_blocks
+  short_len = raw_cw // n_blocks
+  divisor = _qr_rs_divisor(ecc_len)
+  blocks = []
+  k = 0
+  for i in range(n_blocks):
+    dat = codewords[k:k + short_len - ecc_len + (0 if i < n_short else 1)]
+    k += len(dat)
+    ecc = _qr_rs_remainder(dat, divisor)
+    if i < n_short:
+      dat = dat + [0]
+    blocks.append(dat + ecc)
+  final = []
+  for i in range(len(blocks[0])):
+    for j, blk in enumerate(blocks):
+      if i != short_len - ecc_len or j >= n_short:
+        final.append(blk[i])
+
+  # 4. 畫固定圖樣（定位點、校正點、時序線、版本資訊）
+  size = ver * 4 + 17
+  m = [[False] * size for _ in range(size)]
+  fn = [[False] * size for _ in range(size)]
+
+  def setf(x, y, dark):
+    m[y][x] = dark
+    fn[y][x] = True
+
+  for i in range(size):
+    setf(6, i, i % 2 == 0)
+    setf(i, 6, i % 2 == 0)
+  for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+    for dy in range(-4, 5):
+      for dx in range(-4, 5):
+        x, y = cx + dx, cy + dy
+        if 0 <= x < size and 0 <= y < size:
+          setf(x, y, max(abs(dx), abs(dy)) not in (2, 4))
+  if ver >= 2:
+    n_align = ver // 7 + 2
+    step = (ver * 4 + n_align * 2 + 1) // (n_align * 2 - 2) * 2
+    pos = [size - 7 - i * step for i in range(n_align - 1)] + [6]
+    pos.reverse()
+    for i in range(n_align):
+      for j in range(n_align):
+        if (i == 0 and j == 0) or (i == 0 and j == n_align - 1) or (i == n_align - 1 and j == 0):
+          continue
+        for dy in range(-2, 3):
+          for dx in range(-2, 3):
+            setf(pos[i] + dx, pos[j] + dy, max(abs(dx), abs(dy)) != 1)
+  # 格式資訊的位置先標記成「固定圖樣」（真正的值之後套完遮罩才填）
+  for i in range(0, 6):
+    fn[i][8] = True
+  fn[7][8] = fn[8][8] = fn[8][7] = True
+  for i in range(9, 15):
+    fn[8][14 - i] = True
+  for i in range(0, 8):
+    fn[8][size - 1 - i] = True
+  for i in range(8, 15):
+    fn[size - 15 + i][8] = True
+  fn[size - 8][8] = True
+  m[size - 8][8] = True
+  if ver >= 7:
+    rem = ver
+    for _ in range(12):
+      rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+    vbits = (ver << 12) | rem
+    for i in range(18):
+      bit = ((vbits >> i) & 1) != 0
+      a, b = size - 11 + i % 3, i // 3
+      setf(a, b, bit)
+      setf(b, a, bit)
+
+  # 5. 把資料位元蛇行填進去
+  i = 0
+  right = size - 1
+  while right >= 1:
+    if right == 6:
+      right = 5
+    for vert in range(size):
+      for j in range(2):
+        x = right - j
+        upward = ((right + 1) & 2) == 0
+        y = size - 1 - vert if upward else vert
+        if not fn[y][x] and i < len(final) * 8:
+          m[y][x] = ((final[i >> 3] >> (7 - (i & 7))) & 1) != 0
+          i += 1
+    right -= 2
+
+  # 6. 套用遮罩，挑最好掃的
+  conds = (
+      lambda x, y: (x + y) % 2 == 0,
+      lambda x, y: y % 2 == 0,
+      lambda x, y: x % 3 == 0,
+      lambda x, y: (x + y) % 3 == 0,
+      lambda x, y: (x // 3 + y // 2) % 2 == 0,
+      lambda x, y: x * y % 2 + x * y % 3 == 0,
+      lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+      lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0,
+  )
+  best, best_score = None, None
+  for mk in (range(8) if mask is None else [mask]):
+    cand = [row[:] for row in m]
+    cond = conds[mk]
+    for y in range(size):
+      for x in range(size):
+        if not fn[y][x] and cond(x, y):
+          cand[y][x] = not cand[y][x]
+    _qr_draw_format(cand, size, mk)
+    score = _qr_penalty(cand, size)
+    if best is None or score < best_score:
+      best, best_score = cand, score
+  return best
+
+
 # 網頁樣式仿 sv_ttk（Sun Valley／Windows 11 Fluent 風格），自動跟隨系統淺色／深色
 UPLOAD_PAGE = """<!doctype html>
 <html lang="zh-Hant"><head><meta charset="utf-8">
@@ -135,9 +392,11 @@ button:disabled{opacity:.45;cursor:default}
 .ok{color:var(--ok)}.err{color:var(--err)}
 </style></head><body><div class="card">
 <h2>檔案上傳</h2>
-<p class="sub">請輸入對方程式上顯示的 8 位數密碼（每 30 秒會更換）</p>
+<p class="sub" id="sub">請輸入對方程式上顯示的 8 位數密碼（每 30 秒會更換）</p>
+<div id="pwbox">
 <label for="pw">密碼</label>
 <input type="text" id="pw" inputmode="numeric" autocomplete="off" maxlength="9" placeholder="0000 0000">
+</div>
 <label for="files">檔案</label>
 <input type="file" id="files" multiple>
 <button id="btn" onclick="go()">上傳</button>
@@ -190,10 +449,18 @@ async function sendOne(file,pw,row){
     x.send(file);
   });
 }
+var needPw=true;
+async function loadInfo(){
+  try{var r=await fetch("/info");var j=await r.json();needPw=(j.need_pw!==false);}catch(e){}
+  document.getElementById("pwbox").style.display=needPw?"":"none";
+  document.getElementById("sub").textContent=needPw?"請輸入對方程式上顯示的 8 位數密碼（每 30 秒會更換）":"請選擇要上傳的檔案";
+}
+loadInfo();
 async function go(){
-  var pw=document.getElementById("pw").value.replace(/\\s/g,"");
+  await loadInfo();
+  var pw=needPw?document.getElementById("pw").value.replace(/\\s/g,""):"";
   var fs=document.getElementById("files").files;
-  if(!/^\\d{8}$/.test(pw)){alert("請輸入 8 位數密碼");return;}
+  if(needPw&&!/^\\d{8}$/.test(pw)){alert("請輸入 8 位數密碼");return;}
   if(!fs.length){alert("請選擇檔案");return;}
   var btn=document.getElementById("btn");btn.disabled=true;
   var list=document.getElementById("list");list.innerHTML="";
@@ -242,6 +509,8 @@ def make_handler(mode):
       if url.path in ("/", "/index.html"):
         mode.log("開啟上傳頁面", ip)
         self._send(200, UPLOAD_PAGE, "text/html; charset=utf-8")
+      elif url.path == "/info":
+        self._send(200, {"need_pw": mode.require_pw})
       elif url.path == "/status":
         rid = parse_qs(url.query).get("id", [""])[0]
         self._send(200, {"status": mode.request_status(rid, ip)})
@@ -262,18 +531,21 @@ def make_handler(mode):
       if mode.server is None:
         self._send(503, {"error": "伺服器已關閉"})
         return
-      if mode.is_locked(ip):
-        mode.log("被鎖定中，拒絕請求", ip)
-        self._send(429, {"error": f"輸錯太多次，請等 {LOCK_SECONDS} 秒後再試"})
-        return
+      need_pw = mode.require_pw  # 只讀一次，避免檢查到一半開關被切換
+      if need_pw:
+        if mode.is_locked(ip):
+          mode.log("被鎖定中，拒絕請求", ip)
+          self._send(429, {"error": f"輸錯太多次，請等 {LOCK_SECONDS} 秒後再試"})
+          return
 
-      pw = unquote(self.headers.get("X-Password", "")).replace(" ", "")
-      if not mode.check_password(pw):
-        mode.record_fail(ip)
-        mode.log("密碼錯誤", ip)
-        self._send(403, {"error": "密碼錯誤（密碼每 30 秒會換，請看最新的）"})
-        return
-      mode.clear_fail(ip)
+        pw = unquote(self.headers.get("X-Password", "")).replace(" ", "")
+        if not mode.check_password(pw):
+          mode.record_fail(ip)
+          mode.log("密碼錯誤", ip)
+          self._send(403, {"error": "密碼錯誤（密碼每 30 秒會換，請看最新的）"})
+          return
+        mode.clear_fail(ip)
+      tag = "" if need_pw else "［免密碼］"
 
       try:
         size = int(self.headers.get("X-Size", ""))
@@ -291,9 +563,9 @@ def make_handler(mode):
       name = safe_filename(unquote(self.headers.get("X-Filename", "")))
       rid, status = mode.add_request(ip, name, size)
       if status == "approved":
-        mode.log(f"請求上傳：{name}（{fmt_size(size)}），一律允許模式，自動核准", ip)
+        mode.log(f"請求上傳：{name}（{fmt_size(size)}）{tag}，一律允許模式，自動核准", ip)
       else:
-        mode.log(f"請求上傳：{name}（{fmt_size(size)}），等待使用者審核", ip)
+        mode.log(f"請求上傳：{name}（{fmt_size(size)}）{tag}，等待使用者審核", ip)
       self._send(200, {"ok": True, "id": rid, "status": status})
 
     def _handle_upload(self, ip):
@@ -384,6 +656,8 @@ class ServerMode(Mode):
     self.transfers = {}  # tid -> {ip, name, size, done, speed, d_last, t_last}
     self.approval_mode = "manual"  # 給執行緒讀的普通變數（tk 變數不能跨執行緒讀）
     self.mode_var = tk.StringVar(master=app, value=self.approval_mode)
+    self.require_pw = True  # 要不要密碼（給執行緒讀的普通變數）。每次開程式預設要密碼
+    self.pw_var = tk.BooleanVar(master=app, value=self.require_pw)
 
     self.port_var = tk.StringVar(master=app, value=str(DEFAULT_PORT))
     self.status_var = tk.StringVar(master=app, value="伺服器：已關閉")
@@ -400,6 +674,8 @@ class ServerMode(Mode):
     self.pending_tree = None
     self.xfer_frame = None
     self.idle_label = None
+    self.qr_canvas = None
+    self.lan_url = None  # 伺服器運作中時，區網網址（QR Code 的內容）
     self.rows = {}  # tid -> 傳輸中那一列的元件
     self._pending_shown = ()
     self._poll_id = None
@@ -537,8 +813,22 @@ class ServerMode(Mode):
         style="Hint.TLabel",
     ).pack()
 
+    # 上方資訊區：左邊是開關／密碼／狀態，右邊是 QR Code
+    info = ttk.Frame(c)
+    info.pack(fill="x")
+    qr_box = ttk.Frame(info)
+    qr_box.pack(side="right", padx=(4, 12), pady=(8, 2))
+    self.qr_canvas = tk.Canvas(
+        qr_box, width=sw(app, QR_BOX), height=sw(app, QR_BOX),
+        highlightthickness=0, bd=0,
+    )
+    self.qr_canvas.pack()
+    ttk.Label(qr_box, text="手機掃描連線", style="Hint.TLabel").pack(pady=(2, 0))
+    left = ttk.Frame(info)
+    left.pack(side="left", fill="both", expand=True)
+
     # 開關列
-    top = ttk.Frame(c)
+    top = ttk.Frame(left)
     top.pack(fill="x", pady=(8, 2), padx=8)
     ttk.Label(top, text="連接埠：").pack(side="left")
     self.port_entry = ttk.Entry(top, textvariable=self.port_var, width=7)
@@ -550,7 +840,7 @@ class ServerMode(Mode):
     ttk.Button(top, text="返回主選單", command=self.back_home).pack(side="right")
 
     # 審核模式列
-    mrow = ttk.Frame(c)
+    mrow = ttk.Frame(left)
     mrow.pack(fill="x", padx=8, pady=2)
     ttk.Label(mrow, text="審核模式：").pack(side="left")
     self.mode_var.set(self.approval_mode)
@@ -562,9 +852,13 @@ class ServerMode(Mode):
         mrow, text="手動審核", value="manual", variable=self.mode_var,
         command=self.on_mode_change,
     ).pack(side="left", padx=4)
+    self.pw_var.set(self.require_pw)
+    ttk.Checkbutton(
+        mrow, text="需要密碼", variable=self.pw_var, command=self.on_pw_toggle
+    ).pack(side="left", padx=(20, 4))
 
     # 動態密碼列
-    prow = ttk.Frame(c)
+    prow = ttk.Frame(left)
     prow.pack(fill="x", padx=8, pady=2)
     ttk.Label(prow, text="目前上傳密碼：").pack(side="left")
     ttk.Label(
@@ -575,11 +869,11 @@ class ServerMode(Mode):
     ttk.Label(prow, textvariable=self.pw_left_var, style="Hint.TLabel").pack(
         side="left", padx=8
     )
-    self.pw_bar = ttk.Progressbar(c, maximum=PW_SECONDS, mode="determinate")
+    self.pw_bar = ttk.Progressbar(left, maximum=PW_SECONDS, mode="determinate")
     self.pw_bar.pack(fill="x", padx=8, pady=(0, 2))
 
-    ttk.Label(c, textvariable=self.status_var).pack(anchor="w", padx=10)
-    ttk.Label(c, textvariable=self.url_var, style="Hint.TLabel").pack(
+    ttk.Label(left, textvariable=self.status_var).pack(anchor="w", padx=10)
+    ttk.Label(left, textvariable=self.url_var, style="Hint.TLabel").pack(
         anchor="w", padx=10
     )
 
@@ -759,6 +1053,11 @@ class ServerMode(Mode):
           t["t_last"] = now
 
   def _refresh_code(self):
+    if not self.require_pw:
+      self.code_var.set("（不需要密碼）")
+      self.pw_left_var.set("")
+      self.pw_bar["value"] = 0
+      return
     code, left = self.get_code()
     if code is None:
       self.code_var.set("－－－－ －－－－")
@@ -831,12 +1130,40 @@ class ServerMode(Mode):
       self.speed_var.set("")
 
   # ---------- 按鈕功能 ----------
+  def on_pw_toggle(self):
+    want = self.pw_var.get()
+    if not want:  # 要關閉密碼：先提醒風險
+      msg = "關閉密碼後，同一個網路裡的人只要知道網址，就能送出上傳請求。"
+      if self.approval_mode == "allow":
+        msg += "\n\n而且現在是「一律允許」，對方不用經過你同意，檔案就會直接存進你的電腦！建議先改成「手動審核」。"
+      else:
+        msg += "\n\n現在是「手動審核」，每個檔案還是要你按「允許」才會收。"
+      msg += "\n\n確定要關閉密碼嗎？"
+      if not messagebox.askyesno("關閉密碼？", msg, icon="warning", parent=self.app):
+        self.pw_var.set(True)
+        return
+    self.require_pw = want
+    self.log("上傳密碼：已開啟" if want else "上傳密碼：已關閉（不需要密碼）")
+
   def on_mode_change(self):
-    self.approval_mode = self.mode_var.get()
+    new_mode = self.mode_var.get()
+    if new_mode == "allow" and not self.require_pw:
+      if not messagebox.askyesno(
+          "確定嗎？",
+          "現在沒有開密碼，如果再改成「一律允許」，同一個網路裡任何人都能直接把檔案存進你的電腦，不用密碼也不用你同意。\n\n確定要這樣嗎？",
+          icon="warning",
+          parent=self.app,
+      ):
+        self.mode_var.set(self.approval_mode)
+        return
+    self.approval_mode = new_mode
     name = "一律允許" if self.approval_mode == "allow" else "手動審核"
     self.log(f"審核模式改為：{name}")
 
   def copy_code(self):
+    if not self.require_pw:
+      messagebox.showinfo("不需要密碼", "目前已關閉密碼，不需要複製。", parent=self.app)
+      return
     code, _ = self.get_code()
     if code is None:
       messagebox.showinfo("沒有密碼", "請先開啟伺服器。", parent=self.app)
@@ -879,13 +1206,52 @@ class ServerMode(Mode):
       self.port_entry.configure(state="disabled" if running else "normal")
     if running:
       port = self.server.server_address[1]
+      self.lan_url = f"http://{get_local_ip()}:{port}"
       self.status_var.set(f"伺服器：運作中（連接埠 {port}）")
-      self.url_var.set(
-          f"本機：http://127.0.0.1:{port}    同一個網路：http://{get_local_ip()}:{port}"
-      )
+      self.url_var.set(f"本機：http://127.0.0.1:{port}    同一個網路：{self.lan_url}")
     else:
+      self.lan_url = None
       self.status_var.set("伺服器：已關閉")
       self.url_var.set("")
+    self.draw_qr()
+
+  def draw_qr(self):
+    """在右上角畫 QR Code（內容是區網網址）。伺服器關閉時顯示提示文字。"""
+    cv = self.qr_canvas
+    try:
+      if cv is None or not cv.winfo_exists():
+        return
+    except tk.TclError:
+      return
+    cv.delete("all")
+    box = sw(self.app, QR_BOX)
+    if self.lan_url is None:
+      cv.configure(bg=PAL["card"])
+      cv.create_text(
+          box // 2, box // 2, text="QR Code\n開啟伺服器後顯示",
+          fill=PAL["muted"], justify="center",
+      )
+      return
+    try:
+      mods = make_qr(self.lan_url)
+    except Exception as e:
+      cv.configure(bg=PAL["card"])
+      cv.create_text(box // 2, box // 2, text="QR Code 產生失敗", fill=PAL["warn"])
+      self.log(f"QR Code 產生失敗：{type(e).__name__}: {e}")
+      return
+    # 一律「白底黑點」＋四格空白邊，不跟著深色主題反轉（反轉的 QR 很多手機掃不出來）
+    n = len(mods)
+    total = n + 8
+    cell = max(2, box // total)
+    off = (box - cell * total) // 2
+    cv.configure(bg="white")
+    cv.create_rectangle(0, 0, box, box, fill="white", outline="")
+    for y, row in enumerate(mods):
+      for x, dark in enumerate(row):
+        if dark:
+          x0 = off + (x + 4) * cell
+          y0 = off + (y + 4) * cell
+          cv.create_rectangle(x0, y0, x0 + cell, y0 + cell, fill="black", outline="")
 
   def toggle_server(self):
     if self.server is None:
