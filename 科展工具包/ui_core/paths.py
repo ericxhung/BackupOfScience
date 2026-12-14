@@ -26,3 +26,19 @@ def app_dir():
   if getattr(sys, "frozen", False):
     return os.path.dirname(os.path.abspath(sys.executable))
   return os.getcwd()
+
+
+def resource_path(rel):
+  """找「跟著程式一起發佈」的唯讀檔案（例如圖示）。絕對路徑原樣回傳。
+  - 一般用 python 執行：以 main.py 所在的資料夾為基準（不管從哪個資料夾下指令都一樣）。
+  - 打包成 exe：以 PyInstaller 解壓出來的資料夾為基準（單檔版是暫存資料夾，資料夾版是 _internal）。
+  跟 app_dir() 不同：app_dir() 是放「會被改寫的設定檔」的地方。
+  """
+  if os.path.isabs(rel):
+    return rel
+  if getattr(sys, "frozen", False):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+  else:
+    main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    base = os.path.dirname(os.path.abspath(main_file)) if main_file else os.getcwd()
+  return os.path.join(base, rel)

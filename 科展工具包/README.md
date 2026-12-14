@@ -54,6 +54,8 @@ modular_ui/
 | `SIGNATURE` | 右下角署名（空＝不顯示） | "" |
 | `DEFAULT_SIZE` / `MIN_SIZE` | 視窗大小／最小大小 | (900,750) / (820,650) |
 | `MODES_PACKAGE` | 模式資料夾名稱 | "modes" |
+| `ICON` | 視窗圖示檔（.ico／.png） | None |
+| `APP_ID` | Windows 工作列程式識別碼（有 ICON 時自動產生） | None |
 | `FALLBACK_MODE_NAMES` | 打包 exe 後保底列入的模式檔名 | () |
 | `STARTUP_PACKAGE` | 優先載入項資料夾名稱 | "startup" |
 | `FALLBACK_STARTUP_NAMES` | 打包 exe 後保底列入的優先項檔名 | () |
@@ -71,6 +73,24 @@ modular_ui/
 樣式：`H2.TLabel`、`Hint.TLabel`、`Title.TLabel`、`Accent.TButton`、`Big.TButton`。
 顏色一律用 `from ui_core import PAL`（`PAL["fg"]`、`PAL["card"]`、`PAL["accent"]`、`PAL["warn"]`…），切換主題才會一起變。
 
+
+## 圖示（icon）
+
+在 `main.py` 的 App 裡設定（圖示檔放在 `main.py` 旁邊，或寫絕對路徑）：
+
+```python
+class App(AppShell):
+  ICON = "app.ico"   # 或 "app.png"
+```
+
+- **主視窗和之後開的所有視窗**（`Toplevel`）都會用同一個圖示。
+- **Windows 工作列：** 有設 `ICON` 時，程式會在建立視窗前自動設定「程式識別碼」（`APP_ID`，預設由 `APP_TITLE` 產生），工作列才不會把你的程式歸在 Python 底下、顯示 Python 的圖示。要自己指定就設 `APP_ID = "mycompany.myapp"`（英文數字和點，不要空格）。**副作用：改了 `APP_TITLE` 或 `APP_ID`，Windows 會當成另一個程式，釘選在工作列的捷徑要重新釘。**
+- 如果工作列還是 Python 的圖示，依序檢查：① 是不是從 IDE（IDLE、PyCharm 等）按執行；② `.ico` 有沒有包含多種尺寸（16、32、48、256）；③ Windows 圖示快取沒更新（登出再登入，或換一個檔名試）。
+- `.ico`：只有 Windows 能用，畫質最好（建議包含 16、32、48、256 等多種尺寸）。`.png`：各系統都能用，但在 Windows 上縮小後可能比較模糊。
+- 找不到檔案或格式不對，只會記錄到 `error_log.txt`，主頁用紅字提醒，程式照常啟動。
+- 啟動畫面是無邊框的小視窗，**沒有圖示**（本來就看不到）。
+- **打包成 exe：** 把 `app.ico` 放在 `build_exe.bat` 旁邊，打包時會自動做兩件事：①當作 exe 檔案本身的圖示；②一起包進程式裡，視窗才找得到。檔名不是 `app.ico` 的話，改 `.bat` 裡的 `ICONFILE`。**PyInstaller 的 `--icon` 要用 `.ico`**，只有 `.png` 的話，exe 檔案圖示不會變（視窗圖示仍可用）。
+- 自己的唯讀資源檔（圖片等）要用 `resource_path("檔名")` 找路徑，不要用 `app_dir()`（那是放會被改寫的設定檔）。
 
 ## 啟動流程與「秒開」
 

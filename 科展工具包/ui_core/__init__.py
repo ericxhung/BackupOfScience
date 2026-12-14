@@ -12,7 +12,7 @@ from .dialogs import ProgressWindow, open_file
 from .loader import discover_modes
 from .markdown import md_setup_tags, render_markdown
 from .mode import Mode
-from .paths import app_dir, enable_high_dpi
+from .paths import app_dir, enable_high_dpi, resource_path
 from .services import ShellServices
 from .splash import Splash
 from .startup import StartupContext, StartupRunner, StartupTask, discover_tasks

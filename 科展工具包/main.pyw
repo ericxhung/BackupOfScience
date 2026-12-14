@@ -9,6 +9,8 @@ class App(KzServices, AppShell):
   APP_TITLE = "科展工具包"
   HOME_SUBTITLE = "請選擇要使用的功能"
   SIGNATURE = "By 洪旭辰"  # 想要右下角署名就填，例如 "By 你的名字"
+  ICON = "app.ico"  # 視窗圖示：.ico（只有 Windows）或 .png，檔案放在 main.py 旁邊；打包 exe 見 README
+  APP_ID = "erichung.good"  # 工作列用的程式識別碼（可省略，有 ICON 時自動產生；英文數字和點，不要空格）
   # 打包成 exe 時，保底把這些模式列入（新增模式請再補上檔名）
   FALLBACK_MODE_NAMES = ("print_mode", "organize_mode", "view_mode", "server_mode", "spectrum_mode")
   # 優先載入項（startup 資料夾）的啟動畫面設定：

@@ -15,6 +15,9 @@
   - InfoCache、range_settings → init_shared_state() 這個空函式，由子類別自己填
   - 打包保底模式名單 → FALLBACK_MODE_NAMES
 
+【圖示】在 App 裡設定 ICON = "app.ico"（或 .png），主視窗和之後開的所有視窗都會用它；
+Windows 工作列的圖示由 APP_ID（程式識別碼）負責，有設 ICON 時會自動處理。
+
 【啟動流程】程式一開就先藏起主視窗、馬上顯示啟動畫面，其餘（主題字體、優先載入項、載入模式、建立畫面）
 都在畫面後面做，全部好了才顯示主視窗。可用 make_splash() 換成自己的動畫。
 
@@ -28,6 +31,8 @@
   - 找不到那個模式，或它的 start() 出錯時，會退回顯示主頁，並在主頁用紅字說明原因。
 """
 
+import ctypes
+import hashlib
 import os
 import sys
 import tkinter as tk
@@ -35,10 +40,10 @@ import tkinter.font as tkfont
 from tkinter import messagebox, ttk
 
 from .loader import discover_modes
-from .paths import app_dir
+from .paths import app_dir, resource_path
 from .services import ShellServices
 from .splash import Splash
-from .startup import StartupRunner, discover_tasks
+from .startup import StartupRunner, _log_error, discover_tasks
 from .theme import (
     PAL, UI_SCALE_CHOICES, load_theme_setting, load_ui_scale, save_theme_setting,
     save_ui_scale, set_palette,
@@ -85,6 +90,8 @@ class AppShell(ShellServices, tk.Tk):
   MIN_SIZE = (820, 650)  # 最小視窗大小（未縮放像素）
   MODES_PACKAGE = "modes"  # 模式放在哪個資料夾（套件名稱）
   FALLBACK_MODE_NAMES = ()  # 打包成 exe 後，保底再列入的模式檔名（不含 .py）
+  APP_ID = None  # Windows 工作列的「程式識別碼」；None＝有設 ICON 時自動用 APP_TITLE 產生，沒設 ICON 就不動
+  ICON = None  # 視窗圖示檔（.ico 或 .png），路徑以 main.py 所在資料夾為基準；None＝用系統預設圖示
   STARTUP_PACKAGE = "startup"  # 優先載入項放在哪個資料夾（沒有這個資料夾就當作沒有優先項）
   FALLBACK_STARTUP_NAMES = ()  # 打包成 exe 後，保底再列入的優先項檔名（不含 .py）
   SPLASH_DELAY = 0  # 開始後超過幾秒才顯示啟動畫面（0＝馬上顯示；設 0.3 可讓「很快就開好」時不閃一下）
@@ -94,7 +101,24 @@ class AppShell(ShellServices, tk.Tk):
   # 如果有模式因此載入失敗，改成 False（動畫會在每個模式檔之間才動一下）。
   START_MODE = None  # 不走首頁：填模式的檔名（不含 .py）或類別名稱；None＝照常顯示主頁
 
+  @classmethod
+  def _set_app_id(cls):
+    """【Windows 工作列圖示】必須在建立視窗「之前」設定，否則工作列會把這個程式歸在 Python 底下，
+    顯示 Python 的圖示。有設 ICON 或 APP_ID 才會動作；其他系統不做事。"""
+    if sys.platform != "win32":
+      return
+    app_id = cls.APP_ID
+    if not app_id:
+      if not cls.ICON:
+        return
+      app_id = "modular_ui." + hashlib.md5(cls.APP_TITLE.encode("utf-8")).hexdigest()[:12]
+    try:
+      ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(str(app_id))
+    except Exception:
+      pass
+
   def __init__(self):
+    type(self)._set_app_id()  # 要在 super().__init__()（建立視窗）之前
     super().__init__()
     self.title(self.APP_TITLE)
     # 先把主視窗藏起來，只顯示啟動畫面；全部準備好才顯示主視窗
@@ -104,6 +128,7 @@ class AppShell(ShellServices, tk.Tk):
     self.startup_errors = []
     self.load_errors = []
     self.start_mode_obj = None
+    self.apply_icon()
 
     # 【UI 美化】依螢幕縮放比例調整（啟動畫面要用到 px()，所以先做）
     # base_tk_scaling＝Windows 顯示縮放換算出來的原始值；ui_scale＝程式內「介面大小」倍率
@@ -160,6 +185,26 @@ class AppShell(ShellServices, tk.Tk):
 
     # 全部好了：顯示主視窗、關掉啟動畫面
     runner.finish(self.deiconify)
+
+  def apply_icon(self):
+    """套用 ICON 指定的視窗圖示（之後開的所有視窗都會用同一個）。失敗只記錄、不影響啟動。"""
+    if not self.ICON:
+      return
+    path = resource_path(self.ICON)
+    try:
+      if not os.path.isfile(path):
+        raise FileNotFoundError(f"找不到圖示檔：{self.ICON}")
+      if path.lower().endswith(".ico"):
+        if sys.platform != "win32":
+          raise ValueError(".ico 只有 Windows 能用，請改用 .png")
+        self.iconbitmap(default=path)  # default＝之後開的視窗也用這個圖示
+      else:
+        self._icon_image = tk.PhotoImage(file=path)  # 要留著參考，不然圖會被回收而消失
+        self.iconphoto(True, self._icon_image)  # True＝之後開的視窗也用這個圖示
+    except Exception as e:
+      msg = f"{type(e).__name__}: {e}"
+      self.startup_errors.append(("圖示", msg))
+      _log_error("圖示", msg)
 
   def _apply_look(self):
     """視窗大小、主題、字體、樣式。"""
