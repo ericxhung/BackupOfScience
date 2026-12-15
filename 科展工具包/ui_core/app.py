@@ -42,7 +42,7 @@ from tkinter import messagebox, ttk
 from .loader import discover_modes
 from .paths import app_dir, resource_path
 from .services import ShellServices
-from .splash import Splash
+from .splash import Splash, load_photo
 from .startup import StartupRunner, _log_error, discover_tasks
 from .theme import (
     PAL, UI_SCALE_CHOICES, load_theme_setting, load_ui_scale, save_theme_setting,
@@ -95,6 +95,9 @@ class AppShell(ShellServices, tk.Tk):
   STARTUP_PACKAGE = "startup"  # 優先載入項放在哪個資料夾（沒有這個資料夾就當作沒有優先項）
   FALLBACK_STARTUP_NAMES = ()  # 打包成 exe 後，保底再列入的優先項檔名（不含 .py）
   SPLASH_DELAY = 0  # 開始後超過幾秒才顯示啟動畫面（0＝馬上顯示；設 0.3 可讓「很快就開好」時不閃一下）
+  SPLASH_ANIMATION = "spin"  # 啟動動畫："spin"＝轉圈（預設）；"slide"＝指定圖檔滑入→停住→滑出→重複
+  SPLASH_IMAGE = None  # SPLASH_ANIMATION = "slide" 時用的圖檔（.ico／.png／.gif），路徑以 main.py 所在資料夾為基準
+  SPLASH_SLIDE = None  # 想改滑動的時間或方向才寫，例如 {"in": 0.3, "hold": 0.8, "out": 0.3, "gap": 0, "from": "left", "to": "right"}
   SPLASH_MIN_SECONDS = 0.0  # 啟動畫面一旦出現，至少停留幾秒（想讓動畫看完整可設 1～2）
   THREADED_LOADING = True  # True＝載入模式檔（import）放背景執行緒，啟動動畫才轉得順；
   # 缺點：模式檔「載入的當下」不可以碰 tkinter（例如檔案最上面就建立 tk.StringVar）。
@@ -243,7 +246,20 @@ class AppShell(ShellServices, tk.Tk):
 
   def make_splash(self):
     """建立啟動畫面。想換成自己的動畫就覆寫它（需要的方法見 splash.py）。"""
-    return Splash(self, self.HOME_TITLE or self.APP_TITLE)
+    photo = None
+    if self.SPLASH_ANIMATION == "slide":
+      try:
+        if not self.SPLASH_IMAGE:
+          raise ValueError('SPLASH_ANIMATION = "slide" 需要同時設定 SPLASH_IMAGE')
+        path = resource_path(self.SPLASH_IMAGE)
+        if not os.path.isfile(path):
+          raise FileNotFoundError(f"找不到啟動畫面圖檔：{self.SPLASH_IMAGE}")
+        photo = load_photo(self, path, int(round(128 * self.scale)))
+      except Exception as e:  # 圖讀不到：記錄，改用轉圈動畫，不影響啟動
+        msg = f"{type(e).__name__}: {e}"
+        self.startup_errors.append(("啟動畫面圖片", msg))
+        _log_error("啟動畫面圖片", msg)
+    return Splash(self, self.HOME_TITLE or self.APP_TITLE, photo=photo, slide=self.SPLASH_SLIDE)
 
   @property
   def has_home(self):
