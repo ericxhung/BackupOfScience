@@ -39,11 +39,13 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import messagebox, ttk
 
+from . import anim
 from .loader import discover_modes
 from .paths import app_dir, resource_path
 from .services import ShellServices
 from .splash import Splash, load_photo
 from .startup import StartupRunner, _log_error, discover_tasks
+from .toast import show_toast
 from .theme import (
     PAL, UI_SCALE_CHOICES, load_theme_setting, load_ui_scale, save_theme_setting,
     save_ui_scale, set_palette,
@@ -102,6 +104,7 @@ class AppShell(ShellServices, tk.Tk):
   THREADED_LOADING = True  # True＝載入模式檔（import）放背景執行緒，啟動動畫才轉得順；
   # 缺點：模式檔「載入的當下」不可以碰 tkinter（例如檔案最上面就建立 tk.StringVar）。
   # 如果有模式因此載入失敗，改成 False（動畫會在每個模式檔之間才動一下）。
+  ANIMATIONS = True  # 裝飾性動畫總開關（視窗淡入、主頁按鈕滑入、進度條平滑）；False＝全部關掉，跟沒有動畫的版本一樣
   START_MODE = None  # 不走首頁：填模式的檔名（不含 .py）或類別名稱；None＝照常顯示主頁
 
   @classmethod
@@ -123,6 +126,7 @@ class AppShell(ShellServices, tk.Tk):
   def __init__(self):
     type(self)._set_app_id()  # 要在 super().__init__()（建立視窗）之前
     super().__init__()
+    anim.set_enabled(self.ANIMATIONS)
     self.title(self.APP_TITLE)
     # 先把主視窗藏起來，只顯示啟動畫面；全部準備好才顯示主視窗
     # （這樣點下去馬上有畫面，慢的事情都在啟動畫面後面做）
@@ -187,7 +191,19 @@ class AppShell(ShellServices, tk.Tk):
     runner.run_step("建立畫面", lambda: self._build_ui(mode_classes))
 
     # 全部好了：顯示主視窗、關掉啟動畫面
-    runner.finish(self.deiconify)
+    runner.finish(self._reveal)
+
+  def _reveal(self):
+    """顯示主視窗：有開動畫就先設成全透明再淡入（動畫由 mainloop 跑）。"""
+    if self.ANIMATIONS and anim.set_alpha(self, 0.0):
+      self.deiconify()
+      anim.fade_in(self, 0.25)
+    else:
+      self.deiconify()
+
+  def toast(self, text, kind="info", seconds=2.5):
+    """右下角的小提示訊息。kind：info／ok／warn。模式裡用 self.app.toast("已儲存")。"""
+    return show_toast(self, text, kind, seconds)
 
   def apply_icon(self):
     """套用 ICON 指定的視窗圖示（之後開的所有視窗都會用同一個）。失敗只記錄、不影響啟動。"""
@@ -445,7 +461,7 @@ class AppShell(ShellServices, tk.Tk):
       pass
     self.setup_styles()
     save_ui_scale(value)
-    self.show_main_home()
+    self.show_main_home(animate=False)
 
   def toggle_theme(self):
     """切換 淺色／科技深色，並重新顯示主頁（其他頁面進入時會用新主題重建）。"""
@@ -462,9 +478,9 @@ class AppShell(ShellServices, tk.Tk):
       sv_ttk.set_theme("dark" if new == "tech" else "light")
     self.setup_styles()
     save_theme_setting(new)
-    self.show_main_home()
+    self.show_main_home(animate=False)
 
-  def show_main_home(self):
+  def show_main_home(self, animate=True):
     # 不走首頁：直接（重新）進入指定的模式。出錯就退回主頁並顯示原因。
     if self.start_mode_obj is not None:
       self.clear_container()
@@ -501,17 +517,29 @@ class AppShell(ShellServices, tk.Tk):
     grid_frame.pack()
 
     # 主頁按鈕由「已載入的模式」自動產生（依各模式的 order 排序）
-    btns = []
+    # 每顆按鈕放在一個「格子」裡；滑入動畫時按鈕在格子內移動（超出格子的部分會被切掉，
+    # 看起來像從格子的左／右邊滑出來）。格子大小固定成按鈕原本的大小，所以排版不受影響。
+    btns = []  # 其實是格子 Frame
+    inner = []  # 按鈕本人
+    ipad = self.px(18)
     for mode in self.mode_objs:
-      btns.append(ttk.Button(
-          grid_frame,
+      cell = ttk.Frame(grid_frame)
+      b = ttk.Button(
+          cell,
           text=mode.title,
           width=22,
           style="Home.Accent.TButton",
           command=mode.start,
-      ))
+      )
+      cell.configure(
+          width=b.winfo_reqwidth(), height=b.winfo_reqheight() + 2 * ipad,
+      )
+      cell.grid_propagate(False)
+      b.place(x=0, y=0, relwidth=1, relheight=1)
+      btns.append(cell)
+      inner.append(b)
 
-    state = {"cols": 0}
+    state = {"cols": 0, "animated": False}
 
     def place_buttons(cols):
       """把按鈕排成 cols 欄（最後一排不滿時靠左）。"""
@@ -519,8 +547,30 @@ class AppShell(ShellServices, tk.Tk):
       for i, b in enumerate(btns):
         b.grid(
             row=i // cols, column=i % cols, sticky="ew",
-            padx=self.px(10), pady=14, ipady=self.px(18),
+            padx=self.px(10), pady=14,
         )
+
+    def start_slide():
+      """主頁按鈕依序滑入：靠左的欄從左邊、靠右的欄從右邊、正中間的從左邊。"""
+      if state["animated"] or not host.winfo_exists():
+        return
+      state["animated"] = True
+      cols = state["cols"] or 1
+      for i, b in enumerate(inner):
+        col = i % cols
+        from_left = col <= (cols - 1) / 2
+        dist = btns[i].winfo_width() or b.winfo_reqwidth()
+        sign = -1 if from_left else 1
+        anim.animate(
+            b, 0.35,
+            lambda t, b=b, sign=sign, dist=dist: b.place_configure(x=int(sign * dist * (1 - t))),
+            delay=0.05 * i,
+        )
+
+    if animate and anim.is_enabled():
+      for b in inner:  # 先藏在格子外面，避免閃一下
+        b.place_configure(x=self.winfo_screenwidth())
+      host.after(60, start_slide)  # 等 relayout 決定好欄數再開始
 
     def relayout(event=None):
       """視窗大小改變時：依可用的寬高決定要排幾欄。"""

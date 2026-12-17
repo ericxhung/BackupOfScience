@@ -443,7 +443,7 @@ def fget(var, default=0.0):
 SETTINGS_NAME = "SpectrumSetting.json"
 # 會存進設定檔的介面變數（App 裡同名的 tk 變數）
 PARAM_VARS = ["var_sens", "var_tol", "var_dpi", "var_mode", "var_degamma", "var_deg", "var_norm", "var_bg",
-              "var_label", "var_hand", "var_snap", "var_drag", "var_alpha", "var_refs", "var_refsrc", "var_bsens"]
+              "var_label", "var_hand", "var_snap", "var_drag", "var_alpha", "var_refs", "var_refsrc", "var_bsens", "var_isneon", "var_use_align", "var_pixel"]
 
 
 def load_settings():
@@ -1238,13 +1238,16 @@ class SpectrumMode(Mode):
         self.var_label = B(value=False)
         self.var_hand = B(value=False)
         self.var_snap = B(value=True)
+        self.var_pixel = B(value=False)     # 只看圖表：X 軸用像素，不換算波長
+        self.var_isneon = B(value=True)     # 第一張照片是不是氖燈
+        self.var_use_align = B(value=False) # 不用氖燈：直接用第 2 頁對齊結果當校正
         self.var_drag = S(value="spec")
         self.var_refs = S(value=DEFAULT_REFS)
         self.var_refsrc = S(value="base")        # 參考波長來源：base＝底圖偵測到的亮線（預設）、list＝手動清單
         self.var_bsens = D(value=6.0)            # 底圖亮線偵測靈敏度 (%)
         self.var_hover = S(value="")
         self.var_cur = S(value="")
-        self.status = S(value="請先按「開啟氖燈照片」。")
+        self.status = S(value="請先按「開啟第一張照片」（有氖燈就開氖燈；沒有就開任一張光譜）。")
         self.apply_cfg_params()
 
     # ---------------- 進入模式：畫出整個畫面 ----------------
@@ -1535,7 +1538,7 @@ class SpectrumMode(Mode):
         self.nb.add(f, text=" 1 裁切（一條線） ")
         bar = ttk.Frame(f)
         bar.pack(fill="x", padx=6, pady=4)
-        for t, c in [("開啟氖燈照片", self.open_neon), ("加入其他光譜照片", self.add_samples),
+        for t, c in [("開啟第一張照片", self.open_neon), ("加入其他光譜照片", self.add_samples),
                      ("自動偵測", self.auto_detect), ("自動求斜率", self.auto_shear_btn),
                      ("⇄ 反向", self.swap_ends), ("聚焦到線", self.focus_line), ("看全圖", self.show_full)]:
             ttk.Button(bar, text=t, command=c).pack(side="left", padx=2)
@@ -1546,6 +1549,8 @@ class SpectrumMode(Mode):
         ttk.Button(bar, text="◀", width=3, command=lambda: self.step_photo(-1)).pack(side="left", padx=(4, 0))
         ttk.Button(bar, text="▶", width=3, command=lambda: self.step_photo(1)).pack(side="left")
         ttk.Checkbutton(bar, text="左鍵＝平移畫面", variable=self.var_hand).pack(side="left", padx=10)
+        ttk.Checkbutton(bar, text="第一張是氖燈（沒有氖燈就取消勾選）", variable=self.var_isneon,
+                        command=self._on_isneon).pack(side="left", padx=4)
         rbar = ttk.Frame(f)
         rbar.pack(fill="x", padx=6)
         ttk.Label(rbar, text="旋轉　目前檢視的這一張：").pack(side="left")
@@ -1581,11 +1586,23 @@ class SpectrumMode(Mode):
         self.ax_strip, self.ax_prof1 = self.fig1.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": [1, 2]})
         self.canvas1, self.tb1 = self._mpl(bot, self.fig1)
 
+    def _first_label(self):
+        return "氖燈照片" if self.var_isneon.get() else "第一張照片"
+
+    def _on_isneon(self):
+        """切換「第一張是氖燈」時，已開啟的第一張立刻改名（圖例、檢視清單都會跟著變）。"""
+        if self.photos:
+            p0 = self.photos[0]
+            p0["name"] = "氖燈" if self.var_isneon.get() else os.path.splitext(os.path.basename(p0["path"]))[0]
+            self.update_view_list()
+            self.status.set("第一張已標為氖燈。" if self.var_isneon.get() else
+                            "第一張已改為一般光譜（不是氖燈）。波長請用第 2 頁對齊，或到第 4 頁勾選像素模式。")
+
     def load_neon_path(self, p):
         img = self.try_load(p)
         if img is None:
             return
-        self.photos = [{"name": "氖燈", "path": p, "img": img}]
+        self.photos = [{"name": "氖燈" if self.var_isneon.get() else os.path.splitext(os.path.basename(p))[0], "path": p, "img": img}]
         self.p0 = self.p1 = None
         self.strips = []
         self.prof = None
@@ -1604,7 +1621,7 @@ class SpectrumMode(Mode):
         self.auto_detect()
 
     def open_neon(self):
-        p = filedialog.askopenfilename(title="選擇氖燈照片", filetypes=IMG_TYPES, initialdir=self._d("photo"), parent=self.app)
+        p = filedialog.askopenfilename(title="選擇第一張光譜照片（氖燈或其他光譜）", filetypes=IMG_TYPES, initialdir=self._d("photo"), parent=self.app)
         if p:
             self._rem("photo", p)
             self.load_neon_path(p)
@@ -1711,20 +1728,20 @@ class SpectrumMode(Mode):
         if img.shape != ref_shape:
             if img.shape[:2] == ref_shape[:2][::-1]:       # 只是寬高對調：多半是直拍／橫拍不同
                 if not messagebox.askyesno(
-                        "方向不同", f"{os.path.basename(p)} 的寬高和氖燈照片剛好相反（可能是直拍、橫拍不同）。\n"
+                        "方向不同", f"{os.path.basename(p)} 的寬高和{self._first_label()}剛好相反（可能是直拍、橫拍不同）。\n"
                                     "要順時針轉 90° 再加入嗎？\n（轉錯方向的話，加入後用旋轉按鈕再轉；選「否」會略過這張）",
                         parent=self.app):
                     return
                 img, rot = rotate_img(img, 90), 90
             else:
-                messagebox.showwarning("尺寸不同", f"{os.path.basename(p)} 的尺寸和氖燈照片不同，無法共用同一條線，已略過。", parent=self.app)
+                messagebox.showwarning("尺寸不同", f"{os.path.basename(p)} 的尺寸和{self._first_label()}不同，無法共用同一條線，已略過。", parent=self.app)
                 return
         self.photos.append({"name": os.path.splitext(os.path.basename(p))[0], "path": p, "img": img,
                             "gain": self.auto_gain(img), "rot": rot})
 
     def add_samples(self):
         if not self.photos:
-            messagebox.showinfo("提示", "請先開啟氖燈照片。", parent=self.app)
+            messagebox.showinfo("提示", "請先開啟第一張照片。", parent=self.app)
             return
         ps = filedialog.askopenfilenames(title="選擇其他光譜照片（可多選）", filetypes=IMG_TYPES, initialdir=self._d("photo"), parent=self.app)
         if ps:
@@ -1738,7 +1755,7 @@ class SpectrumMode(Mode):
 
     def auto_detect(self):
         if not self.photos:
-            messagebox.showinfo("提示", "請先開啟氖燈照片。", parent=self.app)
+            messagebox.showinfo("提示", "請先開啟第一張照片。", parent=self.app)
             return
         try:
             p0, p1, wsup, res = auto_line_multi([ph["img"] for ph in self.photos])
@@ -1959,7 +1976,7 @@ class SpectrumMode(Mode):
         ax2.legend(fontsize=8, loc="upper right")
         m = self.strips[0].max(axis=2)
         sat = float((m >= 250).sum()) / max(1, int((m >= 80).sum()))
-        self.status.set(f"裁切線長 {L:.0f} px、寬 {w} px；氖燈亮處的飽和比例 {sat * 100:.0f}%"
+        self.status.set(f"裁切線長 {L:.0f} px、寬 {w} px；{self._first_label()}亮處的飽和比例 {sat * 100:.0f}%"
                         + ("　⚠ 偏高，峰位置會不準，建議降低曝光重拍" if sat > 0.15 else ""))
         self.show_line_info()
         self.canvas1.draw_idle()
@@ -2009,6 +2026,8 @@ class SpectrumMode(Mode):
         en.bind("<Return>", lambda ev: self.draw_align())
         ttk.Button(r, text="套用清單", command=self.draw_align).pack(side="left")
         ttk.Checkbutton(r, text="兩點對齊時吸附到亮線／參考線", variable=self.var_snap).pack(side="left", padx=8)
+        ttk.Checkbutton(r, text="不用氖燈：直接用這頁的對齊結果當校正（跳過第 3 頁）", variable=self.var_use_align,
+                        command=self._on_use_align).pack(side="left", padx=8)
         sl = ttk.Frame(f)
         sl.pack(fill="x", padx=6)
         upd = lambda: self.align.schedule()
@@ -2042,6 +2061,33 @@ class SpectrumMode(Mode):
         L = max(1, len(self.prof) - 1)
         span, c = fget(self.var_span, 200.0), fget(self.var_center, 600.0)
         return (c - span / 2.0) + span * np.asarray(x, float) / L
+
+    def sync_align_calib(self):
+        """勾選「不用氖燈」時，波長直接由第 2 頁滑桿（中心波長＋總寬度）換算，一次式。"""
+        if not self.var_use_align.get() or self.prof is None or len(self.prof) < 2:
+            return
+        L = len(self.prof) - 1
+        span, c = fget(self.var_span, 200.0), fget(self.var_center, 600.0)
+        k, b = span / L, c - span / 2.0
+        self.coef = np.array([k, b], float)
+        self.calib = {"deg": 1, "coef_highest_first": [float(k), float(b)], "n": 0, "source": "align",
+                      "note": "未用氖燈比對，波長由第2頁對齊結果直接換算（無 RMS）"}
+
+    def _on_use_align(self):
+        if self.var_use_align.get():
+            if not self.compute_profile():
+                self.var_use_align.set(False)
+                messagebox.showinfo("提示", "請先在第 1 頁開啟照片並設好裁切線。", parent=self.app)
+                return
+            self.sync_align_calib()
+            self.lbl_res.set("目前使用第 2 頁對齊結果當校正（未比對亮線，沒有 RMS）")
+            self.status.set("已改用對齊結果當校正：到第 4 頁輸出即可。之後再拖曳對齊，輸出時會自動跟著更新。")
+        else:
+            self.coef = None
+            self.calib = None
+            self.lbl_res.set("尚未計算校正")
+            self.status.set("已取消「不用氖燈」，請到第 3 頁比對校正。")
+        self.refresh_table()
 
     def lam_final(self, x):
         return np.polyval(self.coef, np.asarray(x, float)) if self.coef is not None else self.lam_lin(x)
@@ -2349,6 +2395,7 @@ class SpectrumMode(Mode):
         xs = self.pk_x[idx]
         ls = np.array([self.pk_ref[i] for i in idx], float)
         c, res = fit_poly(xs, ls, deg)
+        self.var_use_align.set(False)   # 用亮線擬合時，不再用對齊結果當校正
         rms = float(np.sqrt(np.mean(res ** 2)))
         loo = loo_rms(xs, ls, deg)
         self.coef = c
@@ -2381,14 +2428,16 @@ class SpectrumMode(Mode):
             ttk.Button(bar, text=t, command=c).pack(side="left", padx=2)
         ttk.Label(bar, text="  輸出 DPI").pack(side="left")
         ttk.Spinbox(bar, from_=72, to=1200, increment=50, textvariable=self.var_dpi, width=6).pack(side="left")
-        for t, v in [("正規化(最大=1)", self.var_norm), ("扣背景", self.var_bg), ("標示峰值波長", self.var_label)]:
+        for t, v in [("正規化(最大=1)", self.var_norm), ("扣背景", self.var_bg), ("標示峰值波長（像素模式＝位置）", self.var_label)]:
             ttk.Checkbutton(bar, text=t, variable=v, command=self.draw_output).pack(side="left", padx=8)
+        ttk.Checkbutton(bar, text="只看圖表：X 軸用像素（不校正波長）", variable=self.var_pixel,
+                        command=self.draw_output).pack(side="left", padx=8)
         self.fig4 = Figure(figsize=(10, 6), constrained_layout=True)
         self.canvas4, self.tb4 = self._mpl(f, self.fig4)
 
     def output_data(self):
         x = np.arange(self.strips[0].shape[1])
-        lam = np.polyval(self.coef, x)
+        lam = x.astype(float) if self.var_pixel.get() else np.polyval(self.coef, x)
         out = []
         for ph, st in zip(self.photos, self.strips):
             p = strip_to_profile(st, self.var_mode.get(), self.var_degamma.get())
@@ -2400,11 +2449,13 @@ class SpectrumMode(Mode):
         return x, lam, out
 
     def draw_output(self):
+        self.sync_align_calib()
         fig = self.fig4
         fig.clear()
         ax = fig.add_subplot(111)
-        if self.coef is None or not self.strips:
-            ax.text(0.5, 0.5, "請先在第 3 頁完成「計算校正」", ha="center", va="center", transform=ax.transAxes)
+        pix = bool(self.var_pixel.get())
+        if (self.coef is None and not pix) or not self.strips:
+            ax.text(0.5, 0.5, "請先在第 3 頁完成「計算校正」\n（或勾選上方「只看圖表：X 軸用像素」）", ha="center", va="center", transform=ax.transAxes)
             self.canvas4.draw_idle()
             return
         x, lam, out = self.output_data()
@@ -2413,15 +2464,19 @@ class SpectrumMode(Mode):
             if self.var_label.get():
                 px, _ = find_peaks(p, thr_frac=max(0.05, fget(self.var_sens, 2.0) / 100.0))
                 for q in px:
-                    ax.annotate(f"{np.polyval(self.coef, q):.1f}", (np.polyval(self.coef, q), np.interp(q, x, p)),
+                    qx = q if pix else np.polyval(self.coef, q)
+                    ax.annotate(f"{qx:.0f}" if pix else f"{qx:.1f}", (qx, np.interp(q, x, p)),
                                 rotation=90, fontsize=7, ha="center", va="bottom")
-        ax.set_xlabel("波長 (nm)")
+        ax.set_xlabel("位置 (像素 px)" if pix else "波長 (nm)")
         ax.set_ylabel("相對亮度" if self.var_norm.get() else "灰階值 (0~255，同 ImageJ)")
         ax.grid(True, alpha=0.3)
         ax.legend()
         self.canvas4.draw_idle()
 
     def _need_calib(self):
+        self.sync_align_calib()
+        if self.strips and self.var_pixel.get():
+            return True
         if self.coef is None or not self.strips:
             messagebox.showinfo("提示", "請先在第 3 頁完成「計算校正」。", parent=self.app)
             return False
@@ -2447,9 +2502,14 @@ class SpectrumMode(Mode):
         x, lam, out = self.output_data()
         with open(p, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)
-            w.writerow(["wavelength_nm", "pixel"] + [n for n, _ in out])
-            for i in range(len(x)):
-                w.writerow([f"{lam[i]:.4f}", int(x[i])] + [f"{pr[i]:.5f}" for _, pr in out])
+            if self.var_pixel.get():
+                w.writerow(["pixel"] + [n for n, _ in out])
+                for i in range(len(x)):
+                    w.writerow([int(x[i])] + [f"{pr[i]:.5f}" for _, pr in out])
+            else:
+                w.writerow(["wavelength_nm", "pixel"] + [n for n, _ in out])
+                for i in range(len(x)):
+                    w.writerow([f"{lam[i]:.4f}", int(x[i])] + [f"{pr[i]:.5f}" for _, pr in out])
         self.status.set(f"已存：{p}")
 
     def _overwrite_warning(self, path):
@@ -2502,6 +2562,7 @@ class SpectrumMode(Mode):
         """把目前所有設定一次匯出成 JSON：參數、裁切線、照片清單、底圖與橫軸校準（含點）、
         參考波長、偵測到的峰與配對、校正結果。（照片本身不會放進去，只記路徑）"""
         import datetime
+        self.sync_align_calib()
         params = {}
         for name in dict.fromkeys(ALL_VARS):
             try:

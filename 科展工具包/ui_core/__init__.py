@@ -7,7 +7,9 @@
 注意：這個套件「不可以」import 任何專案自己的檔案（modes 之類），否則會循環 import。
 """
 
+from . import anim
 from .app import HAS_SV_TTK, AppShell
+from .busy import BusySpinner
 from .dialogs import ProgressWindow, open_file
 from .loader import discover_modes
 from .markdown import md_setup_tags, render_markdown
@@ -17,6 +19,7 @@ from .services import ShellServices
 from .splash import Splash
 from .startup import StartupContext, StartupRunner, StartupTask, discover_tasks
 from .store import load_json, save_json
+from .toast import show_toast
 from .textutil import disp_width, natural_key
 from .theme import (
     PAL, PALETTES, UI_SCALE_CHOICES, listbox_colors, load_theme_setting,

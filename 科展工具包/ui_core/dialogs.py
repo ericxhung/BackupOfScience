@@ -3,8 +3,11 @@
 import os
 import subprocess
 import sys
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
+
+from . import anim
 
 
 def open_file(path):
@@ -39,6 +42,7 @@ class ProgressWindow(tk.Toplevel):
     super().__init__(parent)
     self.title(title)
     self.cancelled = False
+    self._last_step = time.monotonic()
     self.resizable(False, False)
     bg = getattr(app, "theme_bg", None)
     if bg:
@@ -68,7 +72,23 @@ class ProgressWindow(tk.Toplevel):
     self.update()
 
   def step(self):
-    self.bar["value"] = self.bar["value"] + 1
+    now = time.monotonic()
+    interval, self._last_step = now - self._last_step, now
+    start = float(self.bar["value"])
+    end = start + 1
+    # 這一步花得越久，進度條滑動越久（最多 0.2 秒、最多佔這一步時間的 15%）；
+    # 步驟很快（< 0.2 秒）時不滑動，所以不會拖慢大量小步驟。
+    dur = min(0.2, 0.15 * interval) if anim.is_enabled() else 0
+    if dur >= 0.03:
+      t0 = time.monotonic()
+      while True:
+        t = min(1.0, (time.monotonic() - t0) / dur)
+        self.bar["value"] = start + (end - start) * anim.ease_out(t)
+        self.update()
+        if t >= 1.0 or self.cancelled:
+          break
+        time.sleep(anim.FRAME_MS / 1000)
+    self.bar["value"] = end
     self.update()
 
   def _cancel(self):
