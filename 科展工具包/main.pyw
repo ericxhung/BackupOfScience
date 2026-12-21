@@ -14,6 +14,8 @@ class App(KzServices, AppShell):
   # 打包成 exe 時，保底把這些模式列入（新增模式請再補上檔名）
   FALLBACK_MODE_NAMES = ("print_mode", "organize_mode", "view_mode", "server_mode", "spectrum_mode")
   # ANIMATIONS = False  # 關掉所有裝飾性動畫（視窗淡入、主頁按鈕滑入、進度條平滑），預設 True
+  # ANIM_FADE = False  # 只關主視窗淡入（ANIMATIONS = True 時才有效）
+  # ANIM_HOME_SLIDE = False  # 只關主頁按鈕滑入（覺得主頁卡可以單獨關掉）
   # 優先載入項（startup 資料夾）的啟動畫面設定：
   SPLASH_ANIMATION = "slide"  # 啟動動畫改成「圖檔滑入→停住→滑出→重複」（預設 "spin" 轉圈）
   SPLASH_IMAGE = "app.ico"  # 滑動用的圖檔（.ico／.png／.gif）；.ico 建議含 128 或 256 的畫面

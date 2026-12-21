@@ -105,6 +105,8 @@ class AppShell(ShellServices, tk.Tk):
   # 缺點：模式檔「載入的當下」不可以碰 tkinter（例如檔案最上面就建立 tk.StringVar）。
   # 如果有模式因此載入失敗，改成 False（動畫會在每個模式檔之間才動一下）。
   ANIMATIONS = True  # 裝飾性動畫總開關（視窗淡入、主頁按鈕滑入、進度條平滑）；False＝全部關掉，跟沒有動畫的版本一樣
+  ANIM_FADE = True  # 主視窗淡入（只有 ANIMATIONS = True 時才有效；覺得開啟時卡可以單獨關掉）
+  ANIM_HOME_SLIDE = True  # 主頁按鈕滑入（只有 ANIMATIONS = True 時才有效；覺得主頁卡可以單獨關掉）
   START_MODE = None  # 不走首頁：填模式的檔名（不含 .py）或類別名稱；None＝照常顯示主頁
 
   @classmethod
@@ -127,6 +129,8 @@ class AppShell(ShellServices, tk.Tk):
     type(self)._set_app_id()  # 要在 super().__init__()（建立視窗）之前
     super().__init__()
     anim.set_enabled(self.ANIMATIONS)
+    self._revealed = False  # 主視窗淡入完成了沒（主頁按鈕要等視窗看得到才開始滑入）
+    self._pending_slide = None
     self.title(self.APP_TITLE)
     # 先把主視窗藏起來，只顯示啟動畫面；全部準備好才顯示主視窗
     # （這樣點下去馬上有畫面，慢的事情都在啟動畫面後面做）
@@ -194,12 +198,19 @@ class AppShell(ShellServices, tk.Tk):
     runner.finish(self._reveal)
 
   def _reveal(self):
-    """顯示主視窗：有開動畫就先設成全透明再淡入（動畫由 mainloop 跑）。"""
-    if self.ANIMATIONS and anim.set_alpha(self, 0.0):
+    """顯示主視窗：有開動畫就先設成全透明再淡入（動畫由 mainloop 跑）；淡入完才讓主頁按鈕滑入。"""
+    def shown():
+      self._revealed = True
+      cb, self._pending_slide = self._pending_slide, None
+      if cb:
+        self.after(30, cb)
+
+    if self.ANIMATIONS and self.ANIM_FADE and anim.set_alpha(self, 0.0):
       self.deiconify()
-      anim.fade_in(self, 0.25)
+      anim.fade_in(self, 0.25, on_done=shown)
     else:
       self.deiconify()
+      shown()
 
   def toast(self, text, kind="info", seconds=2.5):
     """右下角的小提示訊息。kind：info／ok／warn。模式裡用 self.app.toast("已儲存")。"""
@@ -551,26 +562,36 @@ class AppShell(ShellServices, tk.Tk):
         )
 
     def start_slide():
-      """主頁按鈕依序滑入：靠左的欄從左邊、靠右的欄從右邊、正中間的從左邊。"""
+      """主頁按鈕依序滑入：單欄時左右交替；多欄時靠左的欄從左、靠右的欄從右、正中間從左。"""
       if state["animated"] or not host.winfo_exists():
         return
       state["animated"] = True
       cols = state["cols"] or 1
       for i, b in enumerate(inner):
         col = i % cols
-        from_left = col <= (cols - 1) / 2
+        if cols == 1:
+          from_left = i % 2 == 0  # 單欄：左右交替，所以兩邊都有
+        else:
+          from_left = col <= (cols - 1) / 2  # 多欄：靠左的欄從左、靠右的從右、正中間從左
         dist = btns[i].winfo_width() or b.winfo_reqwidth()
         sign = -1 if from_left else 1
-        anim.animate(
-            b, 0.35,
-            lambda t, b=b, sign=sign, dist=dist: b.place_configure(x=int(sign * dist * (1 - t))),
-            delay=0.05 * i,
-        )
+        last = [None]
 
-    if animate and anim.is_enabled():
+        def move(t, b=b, sign=sign, dist=dist, last=last):
+          x = int(sign * dist * (1 - t))
+          if x != last[0]:  # 位置沒變就不重畫（重畫按鈕是最花時間的部分）
+            last[0] = x
+            b.place_configure(x=x)
+
+        anim.animate(b, 0.35, move, delay=0.05 * i)
+
+    if animate and anim.is_enabled() and self.ANIM_HOME_SLIDE:
       for b in inner:  # 先藏在格子外面，避免閃一下
         b.place_configure(x=self.winfo_screenwidth())
-      host.after(60, start_slide)  # 等 relayout 決定好欄數再開始
+      if self._revealed:  # 視窗已經看得到（例如從別的頁回來）：等 relayout 決定好欄數就開始
+        host.after(60, start_slide)
+      else:  # 第一次進主頁：等主視窗淡入完成才開始，不然視窗還看不到時動畫就播完了
+        self._pending_slide = start_slide
 
     def relayout(event=None):
       """視窗大小改變時：依可用的寬高決定要排幾欄。"""

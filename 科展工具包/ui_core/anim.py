@@ -1,4 +1,4 @@
-"""小動畫工具：全部都是「依時間」計算，卡一下只會跳格，不會讓整段動畫變慢。
+"""小動畫工具：依時間計算；畫面卡住時動畫從卡住的地方接著走，不會直接跳到結束；每格畫得慢時會跳過幾格趕上時間。
 
   animate(widget, 秒數, step, done=None)   在 N 秒內把 t 從 0 變到 1，每格呼叫 step(t)
   fade_in(視窗, 秒數)                      視窗從透明淡入（需要作業系統支援 -alpha，Windows 沒問題）
@@ -51,11 +51,13 @@ class Animation:
     self._job = None
 
 
-def animate(widget, duration, step, done=None, ease=ease_out, force=False, delay=0.0):
+def animate(widget, duration, step, done=None, ease=ease_out, force=False, delay=0.0, max_dt=0.05):
   """在 duration 秒內呼叫 step(進度 0→1)。
 
   動畫被關掉（ANIMATIONS = False）時，直接 step(1.0) 再 done()，不排程。
   force=True 表示這是「功能性」動畫（例如 Toast 要自己計時），不受總開關影響。
+  max_dt：第一格最多只算這麼多秒（避開剛開啟時的排版卡頓），之後每格最多算 0.1 秒。
+  畫面卡住時，動畫會從卡住的地方接著走，不會一下子跳到結束而看不到。
   """
   anim = Animation()
   anim._widget = widget
@@ -69,7 +71,7 @@ def animate(widget, duration, step, done=None, ease=ease_out, force=False, delay
       pass
     return anim
 
-  start = time.monotonic() + delay
+  clock = {"elapsed": -float(delay), "last": time.monotonic(), "first": True}
 
   def tick():
     anim._job = None
@@ -80,10 +82,16 @@ def animate(widget, duration, step, done=None, ease=ease_out, force=False, delay
         anim.running = False
         return
       now = time.monotonic()
-      if now < start:
+      # 第一格最多算 max_dt（避開剛開啟時的排版卡頓）；之後最多算 0.1 秒：
+      # 每格畫得慢時，動畫會跳過幾格趕上時間，而不是變成慢動作。
+      cap = max_dt if clock["first"] else max(max_dt, 0.1)
+      clock["first"] = False
+      clock["elapsed"] += min(now - clock["last"], cap)
+      clock["last"] = now
+      if clock["elapsed"] < 0:  # 還在等 delay
         anim._job = widget.after(FRAME_MS, tick)
         return
-      t = min(1.0, (now - start) / duration)
+      t = min(1.0, clock["elapsed"] / duration)
       step(ease(t))
       if t >= 1.0:
         anim.running = False
@@ -94,7 +102,7 @@ def animate(widget, duration, step, done=None, ease=ease_out, force=False, delay
     except tk.TclError:
       anim.running = False
 
-  # 第 0 格立刻畫（delay 時等時間到了才開始）
+  # 第 0 格立刻畫（有 delay 時等時間到了才開始）
   if delay <= 0:
     try:
       step(ease(0.0))
