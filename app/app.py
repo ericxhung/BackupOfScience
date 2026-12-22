@@ -1,352 +1,489 @@
-import io
-import json
-import os
-import re
-import string
-from datetime import datetime
-from flask import (
-    Flask,
-    abort,
-    jsonify,
-    make_response,
-    render_template,
-    request,
-    send_file,
-)
-import markdown
+"""科展工具包網頁版：Vercel Python 後端（Flask）。
+讀取 repo 根目錄「電阻」資料夾裡的 Excel，整理成跟瀏覽器版 core.js 相同的資訊格式（JSON）。
+算 Rx／取值範圍仍由瀏覽器的 core.js 負責。
+  /api/kz?op=list              → 檔案清單
+  /api/kz?op=file&path=相對路徑  → 單一檔案的資訊
+"""
+import array, bisect, json, math, os, re, statistics, string, sys
 import openpyxl
-import pandas as pd
+from flask import Flask, jsonify, request, send_from_directory
 
-CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-TEMPLATE_DIR = os.path.join(CURRENT_DIR, "templates")
-ROOT_DIR = os.path.dirname(CURRENT_DIR)  # C:\Users\USER\Documents\科資
-RESISTOR_DIR = os.path.join(ROOT_DIR, "電阻")
+GRID_ROWS = 30  # 跟原本程式掃描範圍一致：1~30 列
+GRID_COLS = 16  # 跟原本程式掃描範圍一致：A~P 欄
+COL_LETTERS = list(string.ascii_uppercase[:GRID_COLS])
 
-app = Flask(__name__, template_folder=TEMPLATE_DIR)
+_RE_RX_LEGACY = re.compile(r"^=\d+\*")
+_RE_AVG_LEGACY = re.compile(r"^=AVERAGE\(", re.IGNORECASE)
+_RE_AVG_RANGE = re.compile(
+    r"^=AVERAGE\(\s*\$?([A-Za-z]+)\$?(\d+)\s*:\s*\$?([A-Za-z]+)\$?(\d+)\s*\)$",
+    re.IGNORECASE,
+)
+_RE_RX_FORMULA = re.compile(
+    r"^=(\d+(?:\.\d+)?)\*\(\s*1023\s*-\s*\$?([A-Za-z]+)\$?(\d+)\s*\)"
+    r"\s*/\s*\$?([A-Za-z]+)\$?(\d+)$"
+)
+_RE_TEMP = re.compile(r"(\d+(?:\.\d+)?)\s*(?:C|℃)", re.IGNORECASE)
+_RE_HUM_TEXT = re.compile(r"(\d+(?:\.\d+)?)\s*[%％]?")
 
 
-def parse_date_from_string(text):
-  match = re.search(r"(\d{4})_(\d{1,2})_(\d{1,2})", text)
-  if match:
-    y, m, d = match.groups()
-    try:
-      dt = datetime(int(y), int(m), int(d))
-      return dt.strftime("%Y-%m-%d")
-    except ValueError:
-      pass
+def is_number(v):
+  return (
+      isinstance(v, (int, float))
+      and not isinstance(v, bool)
+      and not (isinstance(v, float) and math.isnan(v))
+  )
+
+
+def coord_to_index(coord):
+  """'J2' -> (欄索引 9, 列索引 1)；格式不對回傳 None。索引都從 0 開始。"""
+  m = re.match(r"^\$?([A-Za-z]+)\$?(\d+)$", str(coord).strip())
+  if not m:
+    return None
+  ci = 0
+  for ch in m.group(1).upper():
+    ci = ci * 26 + (ord(ch) - 64)
+  return ci - 1, int(m.group(2)) - 1
+
+
+def grid_value(grid, coord):
+  idx = coord_to_index(coord)
+  if idx is None:
+    return None
+  ci, ri = idx
+  if 0 <= ri < GRID_ROWS and 0 <= ci < GRID_COLS:
+    return grid[ri][ci]
   return None
 
 
-def get_all_resistor_data(mode="RESISTOR"):
-  file_list = []
-  if os.path.exists(RESISTOR_DIR):
-    for root, dirs, files in os.walk(RESISTOR_DIR):
-      for file in files:
-        if file.lower().endswith((".xlsx", ".xls", ".xlsm")):
-          f_path = os.path.join(root, file)
-          folder_name = os.path.basename(root)
-          date_str = parse_date_from_string(file) or parse_date_from_string(
-              folder_name
-          )
-          if not date_str:
-            date_str = "2026-01-01"
-          file_list.append({"path": f_path, "filename": file, "date": date_str})
-
-  if not file_list:
-    return pd.DataFrame()
-
-  setting_path = os.path.join(ROOT_DIR, "setting.json")
-  item_mapping = {}
-  if os.path.exists(setting_path):
+def number_or_error(v):
+  """回傳 (數字或 None, 錯誤文字或 None)。Excel 錯誤值（#DIV/0! 等）會回傳錯誤文字。"""
+  if is_number(v):
+    return float(v), None
+  if isinstance(v, str):
+    s = v.strip()
+    if s.startswith("#"):
+      return None, s
     try:
-      with open(setting_path, "r", encoding="utf-8") as sf:
-        item_mapping = json.load(sf)
-    except Exception:
-      pass
+      return float(s), None
+    except ValueError:
+      return None, None
+  return None, None
 
-  if not item_mapping:
-    all_sheets = set()
-    for f in file_list:
-      try:
-        wb = openpyxl.load_workbook(f["path"], read_only=True, data_only=True)
-        for sname in wb.sheetnames:
-          if (
-              sname not in ["氣溫", "溫度"]
-              and "plxdaq" not in sname.lower()
-          ):
-            all_sheets.add(sname)
-        wb.close()
-      except Exception:
-        pass
-    item_mapping = {sname: [sname] for sname in sorted(list(all_sheets))}
 
-  matrix_data = {}
-  cols = list(string.ascii_uppercase[:16])
-  rows = range(1, 31)
-  pattern = (
-      re.compile(r"^=\d+\*")
-      if mode == "RESISTOR"
-      else re.compile(r"^=AVERAGE\(", re.IGNORECASE)
-  )
+def _fmt_plain(x):
+  x = float(x)
+  return str(int(x)) if x.is_integer() else str(round(x, 1))
 
-  for f in file_list:
-    date_key = f["date"]
-    if date_key not in matrix_data:
-      matrix_data[date_key] = {}
 
+def parse_hum_percent(v):
+  """把濕度欄的值轉成百分比數字（0~1 視為比例）。無法判斷回傳 None。"""
+  pct = None
+  if is_number(v):
+    pct = float(v)
+  elif isinstance(v, str):
+    s = v.strip()
     try:
-      wb_f = openpyxl.load_workbook(f["path"], data_only=False)
-      wb_d = openpyxl.load_workbook(f["path"], data_only=True)
-
-      for item_name, raw_sheets in item_mapping.items():
-        val_found = None
-        for sname in raw_sheets:
-          if sname in wb_f.sheetnames and sname in wb_d.sheetnames:
-            sf, sd = wb_f[sname], wb_d[sname]
-            coord = None
-            for c in cols:
-              for r in rows:
-                cell_ref = f"{c}{r}"
-                v = sf[cell_ref].value
-                if v and isinstance(v, str) and pattern.match(v):
-                  coord = cell_ref
-                  break
-              if coord:
-                break
-
-            if coord and sd[coord].value is not None:
-              try:
-                val_found = float(sd[coord].value)
-                break
-              except ValueError:
-                pass
-        matrix_data[date_key][item_name] = (
-            val_found if val_found is not None else ""
-        )
-
-      wb_f.close()
-      wb_d.close()
-    except Exception:
-      pass
-
-  df = pd.DataFrame(matrix_data)
-  final_order = list(item_mapping.keys())
-  for s in final_order:
-    if s not in df.index:
-      df.loc[s] = ""
-  df = df.reindex(index=final_order)
-  df = df.reindex(sorted(df.columns), axis=1)
-  return df
+      pct = float(s)
+    except ValueError:
+      m = _RE_HUM_TEXT.search(s)
+      if m:
+        pct = float(m.group(1))
+  if pct is None:
+    return None
+  if 0 <= pct <= 1:
+    pct = pct * 100
+  if not (0 <= pct <= 100):
+    return None
+  return pct
 
 
-# ------------------- 路由 -------------------
+def _legacy_hum_text(rv):
+  """跟舊版一樣的濕度文字轉換（舊版行為原封不動保留）。"""
+  if isinstance(rv, (int, float)):
+    if 0 <= rv <= 1:
+      return _fmt_plain(rv * 100)
+    return str(rv)
+  s = str(rv).strip()
+  try:
+    f_val = float(s)
+    if 0 <= f_val <= 1:
+      return _fmt_plain(f_val * 100)
+    return str(f_val)
+  except ValueError:
+    m = _RE_HUM_TEXT.search(s)
+    if m:
+      f_val = float(m.group(1))
+      if 0 <= f_val <= 1:
+        return _fmt_plain(f_val * 100)
+      return str(f_val)
+  return ""
 
 
-@app.route("/")
-def index():
-  df = get_all_resistor_data()
-  dates = list(df.columns) if not df.empty else []
-  items = list(df.index) if not df.empty else []
-
-  chart_datasets = []
-  colors = [
-      "#3b82f6",
-      "#ef4444",
-      "#10b981",
-      "#f59e0b",
-      "#8b5cf6",
-      "#ec4899",
-      "#06b6d4",
-      "#84cc16",
-  ]
-
-  for idx, item in enumerate(items):
-    row_vals = [
-        df.loc[item, d] if pd.notna(df.loc[item, d]) and df.loc[item, d] != "" else None
-        for d in dates
-    ]
-    chart_datasets.append({
-        "label": item,
-        "data": row_vals,
-        "borderColor": colors[idx % len(colors)],
-        "backgroundColor": colors[idx % len(colors)],
-        "fill": False,
-    })
-
-  summary_chart = {"labels": dates, "datasets": chart_datasets}
-  return render_template(
-      "index.html", dates=dates, items=items, summary_chart=summary_chart
-  )
+def legacy_first_reading(grid_d):
+  """舊版做法：欄優先掃描，取第一個「xx C」當溫度，它右邊那格當濕度。"""
+  auto_temp = ""
+  auto_hum = ""
+  for ci in range(GRID_COLS):
+    for ri in range(GRID_ROWS):
+      val = grid_d[ri][ci]
+      if val is not None and not auto_temp:
+        m = _RE_TEMP.search(str(val).strip())
+        if m:
+          try:
+            auto_temp = str(int(float(m.group(1))))
+          except ValueError:
+            auto_temp = m.group(1)
+          if ci + 1 < GRID_COLS:
+            right = grid_d[ri][ci + 1]
+            if right is not None:
+              auto_hum = _legacy_hum_text(right)
+      if auto_temp and auto_hum:
+        break
+    if auto_temp and auto_hum:
+      break
+  return auto_temp, auto_hum
 
 
-@app.route("/chart")
-def chart_page():
-  df = get_all_resistor_data()
-  dates = list(df.columns) if not df.empty else []
-  items = list(df.index) if not df.empty else []
-
-  selected_query = request.args.get("items", "")
-  default_selected = (
-      [i.strip() for i in selected_query.split(",") if i.strip()]
-      if selected_query
-      else []
-  )
-
-  item_data_map = {}
-  for item in items:
-    points = []
-    for d in dates:
-      v = df.loc[item, d]
-      if pd.notna(v) and v != "":
-        points.append({"date": d, "value": float(v)})
-    item_data_map[item] = points
-
-  return render_template(
-      "chart.html",
-      items=items,
-      dates=dates,
-      default_selected=json.dumps(default_selected, ensure_ascii=False),
-      item_data_map=json.dumps(item_data_map, ensure_ascii=False),
-  )
+TH_MODE_FIRST = "開頭第一筆（原本做法）"
+TH_MODE_MEDIAN = "整個檔案所有紀錄的中位數"
 
 
-@app.route("/files")
-def files_page():
-  rel_path = request.args.get("path", "")
-  target_dir = os.path.normpath(os.path.join(ROOT_DIR, rel_path))
-  if not target_dir.startswith(ROOT_DIR):
-    target_dir = ROOT_DIR
-    rel_path = ""
+def first_reading(info):
+  """開頭第一筆：優先用溫度工作表；沒有的話用第一個有溫濕度紀錄的工作表。"""
+  for sh in info["sheets"]:
+    if sh["kind"] == "temp":
+      return legacy_first_reading(sh["grid_d"])
+  for sh in info["sheets"]:
+    if sh["th"]:
+      return legacy_first_reading(sh["grid_d"])
+  return "", ""
 
-  if os.path.isfile(target_dir):
-    filename = os.path.basename(target_dir)
-    ext = os.path.splitext(filename)[1].lower()
-    content_type = "unknown"
-    preview_data = ""
 
-    try:
-      if ext in [".txt", ".bat"]:
-        content_type = "text"
-        with open(target_dir, "r", encoding="utf-8", errors="ignore") as f:
-          preview_data = f.read()
+def median_reading(info):
+  """整個檔案所有有效溫濕度紀錄的中位數（會擋掉偶爾出現的怪值）。"""
+  ts = []
+  hs = []
+  for sh in info["sheets"]:
+    for t, h in sh["th"]:
+      ts.append(t)
+      hs.append(h)
+  if not ts:
+    return "", ""
+  return _fmt_plain(statistics.median(ts)), _fmt_plain(statistics.median(hs))
 
-      elif ext == ".py":
-        content_type = "code"
-        with open(target_dir, "r", encoding="utf-8", errors="ignore") as f:
-          preview_data = f.read()
 
-      elif ext == ".json":
-        content_type = "json"
-        with open(target_dir, "r", encoding="utf-8", errors="ignore") as f:
-          preview_data = f.read()
+def detect_layout(grid_f, hdr):
+  """依公式意思辨識版型，回傳 dict；認不出來回傳 None。"""
+  avg = None
+  for ci in range(GRID_COLS):
+    for ri in range(GRID_ROWS):
+      v = grid_f[ri][ci]
+      if isinstance(v, str):
+        m = _RE_AVG_RANGE.match(v.strip())
+        if m and m.group(1).upper() == m.group(3).upper():
+          r1, r2 = int(m.group(2)), int(m.group(4))
+          if r1 > r2:
+            r1, r2 = r2, r1
+          avg = {
+              "cell": f"{COL_LETTERS[ci]}{ri + 1}",
+              "col": m.group(1).upper(),
+              "r1": r1,
+              "r2": r2,
+          }
+          break
+    if avg:
+      break
+  if not avg:
+    return None
 
-      elif ext == ".md":
-        content_type = "markdown"
-        with open(target_dir, "r", encoding="utf-8", errors="ignore") as f:
-          raw_md = f.read()
-          preview_data = {
-              "raw": raw_md,
-              "html": markdown.markdown(
-                  raw_md, extensions=["tables", "fenced_code"]
-              ),
+  # 版型一：有一格 =k*(1023-平均格)/平均格  → 平均的是 A0，Rx 就是那格
+  for ci in range(GRID_COLS):
+    for ri in range(GRID_ROWS):
+      v = grid_f[ri][ci]
+      if isinstance(v, str):
+        m = _RE_RX_FORMULA.match(v.strip())
+        if (
+            m
+            and (m.group(2) + m.group(3)).upper() == avg["cell"]
+            and (m.group(4) + m.group(5)).upper() == avg["cell"]
+        ):
+          return {
+              "kind": "A0",
+              "avg_cell": avg["cell"],
+              "r1": avg["r1"],
+              "r2": avg["r2"],
+              "a0_col": avg["col"],
+              "rx_cell": f"{COL_LETTERS[ci]}{ri + 1}",
+              "k": float(m.group(1)),
           }
 
-      elif ext in [".jpg", ".png", ".jpeg"]:
-        content_type = "image"
-        preview_data = f"/raw_file?path={rel_path}"
+  # 版型二：平均的那一欄每列都是 =k*(1023-D2)/D2 → 平均的是 R(電阻)，這格就是 Rx
+  avg_ci = coord_to_index(avg["col"] + "1")[0]
+  if avg_ci < GRID_COLS:
+    for ri in range(1, GRID_ROWS):
+      v = grid_f[ri][avg_ci]
+      if isinstance(v, str):
+        m = _RE_RX_FORMULA.match(v.strip())
+        if (
+            m
+            and m.group(2).upper() == m.group(4).upper()
+            and m.group(3) == m.group(5)
+        ):
+          return {
+              "kind": "R",
+              "avg_cell": avg["cell"],
+              "r1": avg["r1"],
+              "r2": avg["r2"],
+              "a0_col": m.group(2).upper(),
+              "rx_cell": avg["cell"],
+              "k": float(m.group(1)),
+          }
+    # 版型三：只有 AVERAGE，欄位標題寫 A0（沒有 Rx 公式）
+    if str(hdr.get(avg_ci, "")).upper() == "A0":
+      return {
+          "kind": "A0",
+          "avg_cell": avg["cell"],
+          "r1": avg["r1"],
+          "r2": avg["r2"],
+          "a0_col": avg["col"],
+          "rx_cell": None,
+          "k": None,
+      }
+  return None
 
-      elif ext in [".xlsx", ".xlsm"]:
-        content_type = "excel"
-        xls = pd.ExcelFile(target_dir)
-        sheets_html = {}
-        for sname in xls.sheet_names[:5]:
-          df_s = pd.read_excel(xls, sheet_name=sname).head(50)
-          sheets_html[sname] = df_s.to_html(
-              classes=(
-                  "table-auto w-full border-collapse border border-gray-300"
-                  " text-xs text-center"
-              ),
-              index=False,
-          )
-        preview_data = sheets_html
 
-      elif ext in [".doc", ".docx"]:
-        content_type = "docx_preview"
-        preview_data = f"/raw_file?path={rel_path}"
+def find_legacy_cells(grid_f):
+  """舊版做法：欄優先掃描，各取第一個 =數字* 與 =AVERAGE( 的格子座標。"""
+  rx_cell = None
+  avg_cell = None
+  for ci in range(GRID_COLS):
+    for ri in range(GRID_ROWS):
+      v = grid_f[ri][ci]
+      if isinstance(v, str):
+        if rx_cell is None and _RE_RX_LEGACY.match(v):
+          rx_cell = f"{COL_LETTERS[ci]}{ri + 1}"
+        if avg_cell is None and _RE_AVG_LEGACY.match(v):
+          avg_cell = f"{COL_LETTERS[ci]}{ri + 1}"
+  return rx_cell, avg_cell
 
-      elif ext == ".html":
-        content_type = "html"
-        preview_data = f"/raw_file?path={rel_path}"
 
-      else:
-        content_type = "unsupported"
+def _pad_row(row, n=GRID_COLS):
+  row = list(row)[:n]
+  if len(row) < n:
+    row.extend([None] * (n - len(row)))
+  return row
 
-    except Exception as e:
-      content_type = "error"
-      preview_data = str(e)
 
-    parent_rel = os.path.dirname(rel_path)
-    return render_template(
-        "files.html",
-        mode="file",
-        rel_path=rel_path,
-        parent_rel=parent_rel,
-        filename=filename,
-        ext=ext,
-        content_type=content_type,
-        preview_data=preview_data,
-    )
+def _read_grid(ws):
+  grid = []
+  for row in ws.iter_rows(
+      min_row=1, max_row=GRID_ROWS, max_col=GRID_COLS, values_only=True
+  ):
+    grid.append(_pad_row(row))
+  while len(grid) < GRID_ROWS:
+    grid.append([None] * GRID_COLS)
+  return grid
 
+
+def build_sheet_info(title, state, grid_f, ws_d):
+  """整理一張工作表的資訊（只讀一遍原始數據，之後所有計算都用這份資料）。"""
+  hdr = {}
+  for i, v in enumerate(grid_f[0]):
+    if v is not None and str(v).strip() != "":
+      hdr[i] = str(v).strip()
+  t_idx = next((i for i, v in hdr.items() if v == "T"), None)
+  h_idx = next((i for i, v in hdr.items() if v == "H"), None)
+  has_formula = any(
+      isinstance(v, str) and v.startswith("=") for row in grid_f for v in row
+  )
+  layout = None
+  rx_cell = None
+  avg_cell = None
+  if "plxdaq" in title.lower():
+    kind = "plxdaq"
+  elif title in ("氣溫", "溫度") or (
+      t_idx is not None and h_idx is not None and not has_formula
+  ):
+    kind = "temp"
   else:
-    items = []
+    layout = detect_layout(grid_f, hdr)
+    rx_cell, avg_cell = find_legacy_cells(grid_f)
+    kind = "data" if (layout or rx_cell or avg_cell) else "other"
+
+  a0_idx = None
+  if layout:
+    idx = coord_to_index(layout["a0_col"] + "1")
+    if idx and idx[0] < GRID_COLS:
+      a0_idx = idx[0]
+
+  a0_rows = array.array("l")
+  a0_vals = array.array("d")
+  th = []
+  grid_d = []
+  for ridx, row in enumerate(
+      ws_d.iter_rows(min_row=1, max_col=GRID_COLS, values_only=True), start=1
+  ):
+    row = _pad_row(row)
+    if ridx <= GRID_ROWS:
+      grid_d.append(row)
+    if ridx >= 2:
+      if a0_idx is not None:
+        v = row[a0_idx]
+        if is_number(v):
+          a0_rows.append(ridx)
+          a0_vals.append(float(v))
+      if t_idx is not None and h_idx is not None:
+        tv = row[t_idx]
+        if isinstance(tv, str):
+          m = _RE_TEMP.search(tv)
+          if m:
+            hv = parse_hum_percent(row[h_idx])
+            if hv is not None:
+              th.append((float(m.group(1)), hv))
+  while len(grid_d) < GRID_ROWS:
+    grid_d.append([None] * GRID_COLS)
+
+  legacy = {
+      "rx_cell": rx_cell,
+      "rx_val": grid_value(grid_d, rx_cell) if rx_cell else None,
+      "a0_cell": avg_cell,
+      "a0_val": grid_value(grid_d, avg_cell) if avg_cell else None,
+  }
+  return {
+      "name": title,
+      "hidden": str(state).lower() != "visible",
+      "kind": kind,
+      "layout": layout,
+      "legacy": legacy,
+      "grid_f": grid_f,
+      "grid_d": grid_d,
+      "a0_rows": a0_rows,
+      "a0_vals": a0_vals,
+      "th": th,
+  }
+
+
+def load_file_info(path):
+  """讀一個 Excel 檔，整理成資訊 dict（唯讀模式，比較快）。失敗時 error 欄位有說明。"""
+  info = {
+      "path": path,
+      "filename": os.path.basename(path),
+      "mtime": None,
+      "size": None,
+      "error": None,
+      "sheets": [],
+  }
+  try:
+    stt = os.stat(path)
+    info["mtime"] = stt.st_mtime
+    info["size"] = stt.st_size
+    raw = []
+    wb_f = openpyxl.load_workbook(path, read_only=True, data_only=False)
     try:
-      for name in os.listdir(target_dir):
-        full_p = os.path.join(target_dir, name)
-        is_dir = os.path.isdir(full_p)
-        child_rel = os.path.join(rel_path, name).replace("\\", "/")
-        items.append({"name": name, "is_dir": is_dir, "rel_path": child_rel})
-    except Exception:
-      pass
-
-    items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
-    parent_rel = (
-        os.path.dirname(rel_path).replace("\\", "/") if rel_path else None
-    )
-
-    return render_template(
-        "files.html",
-        mode="dir",
-        rel_path=rel_path,
-        parent_rel=parent_rel,
-        items=items,
-    )
+      for ws in wb_f.worksheets:
+        raw.append(
+            (ws.title, getattr(ws, "sheet_state", "visible"), _read_grid(ws))
+        )
+    finally:
+      wb_f.close()
+    wb_d = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+      for title, state, grid_f in raw:
+        info["sheets"].append(
+            build_sheet_info(title, state, grid_f, wb_d[title])
+        )
+    finally:
+      wb_d.close()
+  except Exception as e:
+    info["error"] = f"{type(e).__name__}: {e}"
+  return info
 
 
-@app.route("/raw_file")
-def raw_file():
-  rel_path = request.args.get("path", "")
-  target_file = os.path.normpath(os.path.join(ROOT_DIR, rel_path))
-  if not target_file.startswith(ROOT_DIR) or not os.path.isfile(target_file):
-    return abort(404)
-  return send_file(target_file)
 
 
-@app.route("/download")
-def download_page():
-  resources = [
-      {
-          "name": "算電阻.py",
-          "path": "算電阻.py",
-          "desc": "本機自動批次為 Excel 工作表插入 I2/I3 公式之 Python 腳本。",
-      },
-      {
-          "name": "整理.py",
-          "path": "整理.py",
-          "desc": "包含 Tkinter GUI 之完整 Excel 數據整理與矩陣匯出工具。",
-      },
-  ]
-  return render_template("download.html", resources=resources)
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)  # repo 根目錄（app/ 的上一層）
+DATA_DIR = os.path.realpath(os.path.join(ROOT, "電阻"))  # ← 要換資料夾就改這裡（vercel.json 的 includeFiles 也要一起改）
+EXTS = (".xlsx", ".xlsm")  # openpyxl 不支援舊的 .xls
+
+
+def _safe(rel):
+  """只允許 _data 底下的檔案（擋掉 ../ 之類的路徑）。"""
+  p = os.path.realpath(os.path.join(DATA_DIR, rel))
+  if p != DATA_DIR and not p.startswith(DATA_DIR + os.sep):
+    return None
+  return p
+
+
+def list_files():
+  out = []
+  for root, _d, names in os.walk(DATA_DIR):
+    for n in names:
+      if n.lower().endswith(EXTS) and not n.startswith(("~$", "X")):
+        full = os.path.join(root, n)
+        out.append({"path": os.path.relpath(full, DATA_DIR).replace(os.sep, "/"), "size": os.path.getsize(full)})
+  out.sort(key=lambda x: x["path"].lower())
+  return out
+
+
+def file_info(rel):
+  full = _safe(rel)
+  if not full or not os.path.isfile(full) or not full.lower().endswith(EXTS):
+    return None
+  info = load_file_info(full)
+  info["path"] = rel
+  info.pop("mtime", None)
+  info.pop("size", None)
+  for sh in info["sheets"]:
+    sh["a0_rows"] = list(sh["a0_rows"])
+    sh["a0_vals"] = list(sh["a0_vals"])
+  return info
+
+
+app = Flask(__name__)
+
+
+@app.get("/api/kz")
+def api_kz():
+  op = request.args.get("op", "list")
+  try:
+    if op == "list":
+      res = jsonify({"files": list_files()})
+    elif op == "file":
+      info = file_info(request.args.get("path", ""))
+      if info is None:
+        return jsonify({"error": "找不到檔案"}), 404
+      res = app.response_class(json.dumps(info, ensure_ascii=False, default=str), mimetype="application/json")
+    else:
+      return jsonify({"error": "未知的 op"}), 400
+  except Exception as e:
+    return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
+  res.headers["Cache-Control"] = "no-store"
+  return res
+
+
+# ---- 網頁本身也由 Python 回傳（網頁檔放在 repo 根目錄的 web/）----
+# 只開放 web/ 底下的檔案；電阻/ 不在這裡面，所以不會被人直接下載。
+WEB = os.path.join(ROOT, "web")
+
+
+def _page(p):
+  res = send_from_directory(WEB, p)
+  # vendor 的大檔（SheetJS、Plotly）可以讓瀏覽器快取，少打擾函式；其他檔案每次重抓
+  res.headers["Cache-Control"] = "public, max-age=86400" if p.startswith("vendor/") else "no-cache"
+  res.headers["X-Content-Type-Options"] = "nosniff"
+  return res
+
+
+@app.get("/")
+def web_index():
+  return _page("index.html")
+
+
+@app.get("/<path:p>")
+def web_file(p):
+  return _page(p)
 
 
 if __name__ == "__main__":
-  app.run(debug=True, host="0.0.0.0", port=5000)
+  app.run(port=8000, debug=False)
