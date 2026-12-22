@@ -109,37 +109,55 @@
       if (!r.ok) throw new Error("伺服器回應 " + r.status);
       const { files } = await r.json();
       if (!files.length) { msg.textContent = "電阻/ 裡沒有 Excel 檔案。"; btn.disabled = false; return; }
-      let added = 0, failed = 0;
-      for (let i = 0; i < files.length; i++) {
-        const rel = files[i].path, id = "srv:" + rel;
-        msg.textContent = `讀取 ${i + 1}/${files.length}：${rel}`; setStatus(msg.textContent);
+      let added = 0;
+      for (const fl of files) {
+        const rel = fl.path, id = "srv:" + rel;
         if (S.files.some((f) => f.id === id)) continue;
-        try {
-          const res = await fetch("/api/kz?op=file&path=" + encodeURIComponent(rel), { cache: "no-store" });
-          const info = await res.json(); if (!res.ok) throw new Error(info.error || res.status);
-          info.path = id;
-          const name = rel.split("/").pop(), folder = rel.includes("/") ? rel.split("/").slice(-2, -1)[0] : "";
-          S.files.push({ id, info, autoDate: KZ.parseDateFromString(name) || KZ.parseDateFromString(folder) || "", manualDate: "", size: files[i].size }); added++;
-        } catch (e) {
-          S.files.push({ id, info: { path: id, filename: rel.split("/").pop(), error: String(e.message || e), sheets: [] }, autoDate: "", manualDate: "", size: 0 }); failed++;
-        }
+        const name = rel.split("/").pop(), folder = rel.includes("/") ? rel.split("/").slice(-2, -1)[0] : "";
+        // 只放「空殼」：檔名和日期先有，內容等需要時才請 Python 讀（info.lazy）
+        S.files.push({ id, info: { path: id, rel, filename: name, error: null, sheets: [], lazy: true }, autoDate: KZ.parseDateFromString(name) || KZ.parseDateFromString(folder) || "", manualDate: "", size: fl.size });
+        added++;
       }
       S.files.sort((a, b) => a.info.filename.toLowerCase().localeCompare(b.info.filename.toLowerCase()));
-      ensureSelections(true); refreshStatus(); toast(`已從雲端資料夾加入 ${added} 個 Excel` + (failed ? `，${failed} 個失敗` : "")); render();
+      ensureSelections(true); refreshStatus(); toast(`已列出 ${added} 個雲端 Excel（內容用到時才讀取）`); render();
     } catch (e) {
-      msg.textContent = "載入失敗：" + e.message + "（本機直接開 index.html 沒有後端，請用 python dev_server.py）"; btn.disabled = false;
+      msg.textContent = "載入失敗：" + e.message + "（本機直接開 index.html 沒有後端，請執行 python app/app.py 再開 http://localhost:8000）"; btn.disabled = false;
     }
   }
+  // 需要某些檔案的內容時才向 Python 要；已讀過的不會重讀
+  async function ensureLoaded(files) {
+    const todo = files.filter((f) => f.info.lazy); if (!todo.length) return 0;
+    let n = 0, fail = 0;
+    for (const f of todo) {
+      n++; setStatus(`讀取中 ${n}/${todo.length}：${f.info.filename}`);
+      f._p = f._p || (async () => {
+        try {
+          const res = await fetch("/api/kz?op=file&path=" + encodeURIComponent(f.info.rel), { cache: "no-store" });
+          const d = await res.json(); if (!res.ok) throw new Error(d.error || res.status);
+          Object.assign(f.info, d, { path: f.id, lazy: false, error: null });
+        } catch (e) { f.info.error = String(e.message || e); f.info.lazy = false; fail++; }
+      })();
+      await f._p;
+    }
+    ensureSelections(false); refreshStatus();
+    if (fail) toast(`${fail} 個檔案讀取失敗（見「檔案」分頁）`);
+    return todo.length;
+  }
+  const loadAllLazy = () => ensureLoaded(S.files);
   function refreshStatus() {
     const { undated } = dateMap();
     const err = S.files.filter((f) => f.info.error).length;
-    setStatus(S.files.length ? `共 ${S.files.length} 個 Excel（無日期 ${undated.length - err}、讀取失敗 ${err}）` : "尚未加入任何 Excel。請到「檔案」分頁加入。");
+    const lazyN = S.files.filter((f) => f.info.lazy).length;
+    setStatus(S.files.length ? `共 ${S.files.length} 個 Excel（無日期 ${undated.length - err}、讀取失敗 ${err}${lazyN ? `、尚未讀取內容 ${lazyN}` : ""}）` : "尚未加入任何 Excel。請到「檔案」分頁加入。");
   }
   function ensureSelections(reset) {
     const { map } = dateMap();
     const dates = Object.keys(map).sort(), items = itemNames();
     if (reset || !S.chart.dates) S.chart.dates = new Set(dates); else S.chart.dates = new Set([...S.chart.dates].filter((d) => dates.includes(d)));
-    if (reset || !S.chart.items) S.chart.items = new Set(items); else S.chart.items = new Set([...S.chart.items].filter((d) => items.includes(d)));
+    if (reset || !S.chart.items) { S.chart.items = new Set(); S.chart.known = new Set(); }
+    S.chart.known = S.chart.known || new Set();
+    for (const n of items) if (!S.chart.known.has(n)) { S.chart.known.add(n); S.chart.items.add(n); } // 新讀進來的項目預設勾選
+    S.chart.items = new Set([...S.chart.items].filter((d) => items.includes(d)));
     if (!dates.includes(S.trend.base)) S.trend.base = dates[0] || "";
     const months = [...new Set(dates.map((d) => d.slice(0, 7)))].sort().reverse();
     const cur = `${S.cal.y}-${String(S.cal.m).padStart(2, "0")}`;
@@ -152,7 +170,16 @@
     $("#tabs").innerHTML = TABS.map(([k, t]) => `<button data-t="${k}" class="${S.tab === k ? "on" : ""}">${t}</button>`).join("");
   }
   const VIEWS = { files: vFiles, cal: vCal, chart: vChart, trend: vTrend, over: vOver, org: vOrg, set: vSet };
-  function render() { renderTabs(); const m = $("#main"); m.innerHTML = ""; VIEWS[S.tab](m); }
+  function render() {
+    renderTabs(); const m = $("#main");
+    // 趨勢、概況、數據整理（步驟二起）一定要看全部檔案：這時才一次讀完
+    const needAll = S.tab === "trend" || S.tab === "over" || (S.tab === "org" && S.org.step > 1);
+    if (needAll && S.files.some((f) => f.info.lazy)) {
+      m.innerHTML = `<div class="card">這個分頁需要全部檔案的內容，讀取中…</div>`; const tab = S.tab;
+      loadAllLazy().then(() => { if (S.tab === tab) render(); }); return;
+    }
+    m.innerHTML = ""; VIEWS[S.tab](m);
+  }
   function go(t) { S.tab = t; render(); window.scrollTo(0, 0); }
   const needFiles = (m) => { if (S.files.length) return false; m.innerHTML = `<div class="card">尚無資料。請先到「檔案」分頁加入 Excel。<br><br><button class="primary" id="goFiles">前往檔案分頁</button></div>`; $("#goFiles").onclick = () => go("files"); return true; };
 
@@ -178,7 +205,7 @@
     <div class="card"><h3>已加入的檔案（${S.files.length}）</h3>
       <div class="tablewrap"><table><tr><th>日期</th><th>檔案</th><th>數據工作表</th><th>有數值</th><th></th></tr>
       ${S.files.map((f) => { const ds = f.info.error ? [] : f.info.sheets.filter((s) => s.kind === "data"); const ok = ds.filter((s) => KZ.sheetHasValues(s)).length;
-        return `<tr><td>${esc(fileDate(f))}</td><td>${esc(f.info.path)}</td><td>${f.info.error ? `<span class="warn">${esc(f.info.error)}</span>` : ds.length}</td><td>${f.info.error ? "" : ok}</td><td><button data-rm="${esc(f.id)}">移除</button></td></tr>`; }).join("") || `<tr><td colspan=5 class="hint">還沒有檔案</td></tr>`}
+        return `<tr><td>${esc(fileDate(f))}</td><td>${esc(f.info.path)}</td><td>${f.info.error ? `<span class="warn">${esc(f.info.error)}</span>` : f.info.lazy ? `<span class="hint">未讀取</span>` : ds.length}</td><td>${f.info.error || f.info.lazy ? "" : ok}</td><td><button data-rm="${esc(f.id)}">移除</button></td></tr>`; }).join("") || `<tr><td colspan=5 class="hint">還沒有檔案</td></tr>`}
       </table></div></div>`;
     const drop = $("#drop");
     $("#inFiles").onchange = (e) => addFiles(e.target.files).then(() => (e.target.value = ""));
@@ -201,7 +228,8 @@
   }
 
   // ================= 取值範圍視窗 =================
-  function openRange() {
+  async function openRange() { if (S.files.some((f) => f.info.lazy)) toast("取值範圍要看全部檔案，讀取中…"); await loadAllLazy(); openRangeNow(); }
+  function openRangeNow() {
     const rows = [];
     for (const f of S.files) { if (f.info.error) continue; for (const sh of f.info.sheets) if (sh.kind === "data") rows.push({ f, sh, key: KZ.rangeKey(f.info.path, sh.name) }); }
     if (!rows.length) { toast("沒有可設定的數據工作表"); return; }
@@ -261,8 +289,8 @@
     $("#pm").onclick = () => shift(-1); $("#nm").onclick = () => shift(1);
     $("#today").onclick = () => { const t = new Date(); S.cal.y = t.getFullYear(); S.cal.m = t.getMonth() + 1; render(); };
     $("#jump").onchange = (e) => { if (e.target.value) { S.cal.y = +e.target.value.slice(0, 4); S.cal.m = +e.target.value.slice(5); render(); } };
-    const show = (ds) => {
-      const fs = map[ds] || []; S.cal.day = ds;
+    const show = async (ds) => {
+      const fs = map[ds] || []; S.cal.day = ds; await ensureLoaded(fs);
       m.querySelectorAll(".day").forEach((c) => c.classList.toggle("on", c.dataset.d === ds));
       $("#dayInfo").innerHTML = `<h3>${ds}（${fs.length} 個 Excel）</h3>` + fs.map((f) => { const items = f.info.sheets.filter((s) => s.kind === "data").map((s) => s.name); const [t, h] = KZ.medianReading(f.info);
         return `<div style="margin-bottom:8px"><b>${esc(f.info.filename)}</b>　<span class="hint">共 ${items.length} 個項目${t ? `　🌡 ${t}°C　💧 ${h}%` : ""}</span><div class="hint">${esc(items.slice(0, 30).join("、"))}${items.length > 30 ? `…另有 ${items.length - 30} 項` : ""}</div></div>`; }).join("");
@@ -304,6 +332,7 @@
     const { map } = dateMap(); const dates = Object.keys(map).sort(), items = itemNames();
     m.innerHTML = `<div class="grid2"><div class="card" id="side">
       <div class="row"><button class="primary" id="draw">📈 畫圖</button><button id="expPts">匯出圖上數據</button><button id="expRep">📤 輸出整理報表</button></div>
+      <div class="row"><button id="loadSel">📥 讀取勾選日期的檔案</button></div><div class="hint" id="lazyHint"></div>
       <h3>軸組合</h3><select id="layout">${LAYOUTS.map(([k, t]) => `<option value="${k}" ${c.layout === k ? "selected" : ""}>${t}</option>`).join("")}</select>
       <h3 style="margin-top:10px">圖型</h3><div class="row">${[["scatter", "散佈圖"], ["line", "折線圖"], ["bar", "長條圖"]].map(([k, t]) => `<label><input type="radio" name="ct" value="${k}" ${c.ctype === k ? "checked" : ""}> ${t}</label>`).join("")}</div>
       <label><input type="checkbox" id="conn" ${c.connect ? "checked" : ""}> 折線圖把各點連起來</label>
@@ -320,12 +349,27 @@
     $("#param").oninput = (e) => (c.param = e.target.value.trim());
     $("#usemap").onchange = (e) => { c.useMap = e.target.checked; ensureSelections(true); render(); };
     bindChecks(m, "cdates", c.dates); bindChecks(m, "citems", c.items);
+    m.querySelector("#cdates").addEventListener("change", updLazyHint); m.querySelectorAll("[data-all=cdates],[data-none=cdates]").forEach((b) => b.addEventListener("click", updLazyHint));
     $("#draw").onclick = draw;
+    $("#loadSel").onclick = async () => { await loadSelected(); };
+    updLazyHint();
     $("#expPts").onclick = () => { if (!c.last.length) return toast("請先畫一張圖，再匯出圖上的數據。"); download("圖上數據.csv", csvText([["日期", "檔案", "項目", "工作表", "數值"], ...c.last.map((p) => [p.date, p.file, p.item, p.sheet, p.value])]), "text/csv"); };
     $("#expRep").onclick = exportReport;
   }
-  function draw() {
-    const c = S.chart; const r = computePoints(); if (!r) return; c.last = r.points;
+  function selectedFiles() { const { map } = dateMap(); return [...S.chart.dates].flatMap((d) => map[d] || []); }
+  function updLazyHint() {
+    const h = $("#lazyHint"); if (!h) return; const n = selectedFiles().filter((f) => f.info.lazy).length;
+    h.textContent = n ? `勾選的日期中有 ${n} 個檔案還沒讀取；按「畫圖」會自動讀取，項目清單讀取後才完整。` : "";
+  }
+  async function loadSelected() {
+    const todo = selectedFiles().filter((f) => f.info.lazy); if (!todo.length) return;
+    await ensureLoaded(todo);
+    const box = $("#citems");
+    if (box) box.innerHTML = itemNames().map((x) => `<label><input type="checkbox" value="${esc(x)}" ${S.chart.items.has(x) ? "checked" : ""}> ${esc(x)}</label>`).join("");
+    updLazyHint();
+  }
+  async function draw() {
+    const c = S.chart; await loadSelected(); const r = computePoints(); if (!r) return; c.last = r.points;
     const { series, cats, skipped } = KZ.prepareSeries(r.points, c.layout, itemNames());
     const total = [...series.values()].reduce((s, v) => s + v.length, 0);
     const missing = [...series.values()].reduce((s, v) => s + v.filter(([, y]) => y == null).length, 0);
@@ -359,8 +403,8 @@
     Plotly.newPlot("plot", traces, layout, { responsive: true, displaylogo: false, toImageButtonOptions: { format: "png", scale: 2 } });
     showWarns(r.warns);
   }
-  function exportReport() {
-    const c = S.chart; const r = computePoints(); if (!r) return;
+  async function exportReport() {
+    const c = S.chart; await loadSelected(); const r = computePoints(); if (!r) return;
     const order = new Map(itemNames().map((n, i) => [n, i])); const points = [...r.points].sort((a, b) => ((order.get(a.item) ?? 1e6) - (order.get(b.item) ?? 1e6)) || a.date.localeCompare(b.date) || a.file.localeCompare(b.file));
     const dates = [...c.dates].sort(), mat = {};
     for (const p of points) { const row = (mat[p.item] = mat[p.item] || {}); if (p.value != null && row[p.date] == null) row[p.date] = p.value; else if (!(p.date in row)) row[p.date] = null; }
@@ -433,7 +477,7 @@
         <div class="row"><button id="g1">前往檔案分頁</button><button id="gr">⚙ 取值範圍設定</button><button class="primary" id="n1">下一步（管理與排序項目）</button></div></div>`;
       m.querySelectorAll("input[name=om]").forEach((r) => (r.onchange = () => (o.mode = r.value)));
       $("#g1").onclick = () => go("files"); $("#gr").onclick = openRange;
-      $("#n1").onclick = () => { if (!usable.length) return alert("請至少加入一個有日期的 Excel 檔案才能進行下一步！"); initItems(); o.step = 2; render(); };
+      $("#n1").onclick = async () => { if (!usable.length) return alert("請至少加入一個有日期的 Excel 檔案才能進行下一步！"); await loadAllLazy(); initItems(); o.step = 2; render(); };
     } else if (o.step === 2) {
       const keys = Object.keys(S.items);
       m.innerHTML = `<div class="card"><h2>【數據整理】步驟二：管理項目順序、合併與刪除工作表</h2>${steps}
