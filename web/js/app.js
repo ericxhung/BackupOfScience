@@ -30,6 +30,27 @@
     $("#toast").appendChild(d);
     setTimeout(() => d.remove(), ms || 3500);
   }
+  // 進度條：progress(已完成, 總數, 文字)；總數 0＝不確定長度；progress(null) 收起
+  function progress(done, total, label) {
+    const el = $("#prog"); if (!el) return;
+    if (done == null) { el.hidden = true; document.body.classList.remove("busy"); return; }
+    el.hidden = false; document.body.classList.add("busy");
+    el.classList.toggle("indet", !total);
+    el.querySelector("i").style.width = total ? Math.round((done / total) * 100) + "%" : "";
+    el.querySelector("span").textContent = (total ? `${done}/${total}　` : "") + (label || "");
+  }
+  // 瀏覽器快取（IndexedDB）：存「Python 解析好的檔案資訊」，用檔案指紋判斷有沒有過期
+  const IDB = {
+    db: null,
+    open() {
+      if (this.db) return Promise.resolve(this.db);
+      return new Promise((res) => { try { const r = indexedDB.open("kz_cache", 1); r.onupgradeneeded = () => r.result.createObjectStore("files", { keyPath: "rel" }); r.onsuccess = () => { this.db = r.result; res(this.db); }; r.onerror = () => res(null); } catch (e) { res(null); } });
+    },
+    async run(mode, fn) { const db = await this.open(); if (!db) return null; return new Promise((res) => { try { const tx = db.transaction("files", mode); const rq = fn(tx.objectStore("files")); tx.oncomplete = () => res(rq ? rq.result : true); tx.onerror = tx.onabort = () => res(null); } catch (e) { res(null); } }); },
+    async all() { return (await this.run("readonly", (st) => st.getAll())) || []; },
+    async put(rec) { return this.run("readwrite", (st) => st.put(rec)); },
+    async clear() { return this.run("readwrite", (st) => st.clear()); },
+  };
   function setStatus(t) { $("#status").textContent = t || ""; }
 
   function download(name, data, type) {
@@ -86,7 +107,7 @@
       if (!/\.(xlsx|xlsm|xls)$/.test(lower)) continue;
       if (file.webkitRelativePath && (file.name.startsWith("~$") || file.name.startsWith("X"))) { skipped++; continue; }
       if (S.files.some((f) => f.info.path === rel && f.size === file.size)) continue;
-      setStatus(`讀取中 ${i + 1}/${arr.length}：${file.name}`);
+      setStatus(`讀取中 ${i + 1}/${arr.length}：${file.name}`); progress(i, arr.length, file.name);
       await new Promise((r) => setTimeout(r, 0));
       let path = rel; let n = 2;
       while (S.files.some((f) => f.info.path === path)) path = `${rel}#${n++}`;
@@ -97,49 +118,66 @@
       added++;
     }
     S.files.sort((a, b) => a.info.filename.toLowerCase().localeCompare(b.info.filename.toLowerCase()));
+    progress(null);
     ensureSelections(true);
     refreshStatus();
     toast(`已加入 ${added} 個 Excel` + (skipped ? `（略過 ${skipped} 個暫存檔或 X 開頭檔案）` : ""));
     render();
   }
   async function loadServer() {
-    const msg = $("#srvMsg"), btn = $("#btnSrv"); btn.disabled = true; msg.textContent = "讀取清單中…";
+    const msg = $("#srvMsg"), btn = $("#btnSrv"); btn.disabled = true; msg.textContent = "讀取清單中…"; progress(0, 0, "向 Python 要檔案清單…");
     try {
       const r = await fetch("/api/kz?op=list", { cache: "no-store" });
       if (!r.ok) throw new Error("伺服器回應 " + r.status);
       const { files } = await r.json();
-      if (!files.length) { msg.textContent = "電阻/ 裡沒有 Excel 檔案。"; btn.disabled = false; return; }
-      let added = 0;
+      if (!files.length) { msg.textContent = "電阻/ 裡沒有 Excel 檔案。"; btn.disabled = false; progress(null); return; }
+      const cache = new Map((await IDB.all()).map((x) => [x.rel, x]));
+      let added = 0, fromCache = 0;
       for (const fl of files) {
         const rel = fl.path, id = "srv:" + rel;
         if (S.files.some((f) => f.id === id)) continue;
         const name = rel.split("/").pop(), folder = rel.includes("/") ? rel.split("/").slice(-2, -1)[0] : "";
         // 只放「空殼」：檔名和日期先有，內容等需要時才請 Python 讀（info.lazy）
-        S.files.push({ id, info: { path: id, rel, filename: name, error: null, sheets: [], lazy: true }, autoDate: KZ.parseDateFromString(name) || KZ.parseDateFromString(folder) || "", manualDate: "", size: fl.size });
-        added++;
+        const hit = cache.get(rel); // 指紋一樣＝檔案沒變，直接用快取，不用再問 Python
+        const ok = hit && hit.hash && hit.hash === fl.hash && hit.info;
+        const info = ok ? Object.assign({}, hit.info, { path: id, rel, lazy: false, error: null }) : { path: id, rel, filename: name, error: null, sheets: [], lazy: true };
+        S.files.push({ id, info, hash: fl.hash, autoDate: KZ.parseDateFromString(name) || KZ.parseDateFromString(folder) || "", manualDate: "", size: fl.size });
+        added++; if (ok) fromCache++;
       }
       S.files.sort((a, b) => a.info.filename.toLowerCase().localeCompare(b.info.filename.toLowerCase()));
-      ensureSelections(true); refreshStatus(); toast(`已列出 ${added} 個雲端 Excel（內容用到時才讀取）`); render();
+      ensureSelections(true); refreshStatus(); progress(null); toast(`已列出 ${added} 個雲端 Excel：${fromCache} 個來自瀏覽器快取，${added - fromCache} 個用到時才讀取`); render();
     } catch (e) {
-      msg.textContent = "載入失敗：" + e.message + "（本機直接開 index.html 沒有後端，請執行 python app/app.py 再開 http://localhost:8000）"; btn.disabled = false;
+      msg.textContent = "載入失敗：" + e.message + "（本機直接開 index.html 沒有後端，請執行 python app/app.py 再開 http://localhost:8000）"; btn.disabled = false; progress(null);
     }
+  }
+  async function updCacheInfo() {
+    const el = $("#cacheMsg"); if (!el) return;
+    const all = await IDB.all(); const kb = Math.round(all.reduce((s, x) => s + JSON.stringify(x).length, 0) / 1024);
+    el.textContent = all.length ? `瀏覽器快取：${all.length} 個檔案（約 ${kb} KB）。檔案內容有變時會自動作廢；懷疑資料不對時，可按「重新整理」清除。` : "瀏覽器快取：目前是空的（讀過的雲端檔案會自動存進來，下次開網頁就不用再讀）。";
+  }
+  async function refreshServer() {
+    if (!confirm("要清除瀏覽器快取，並重新向雲端要檔案清單嗎？（取值範圍與項目設定不會被清掉）")) return;
+    progress(0, 0, "清除快取…"); await IDB.clear();
+    S.files = S.files.filter((f) => !f.id.startsWith("srv:")); ensureSelections(true); refreshStatus();
+    await loadServer(); updCacheInfo();
   }
   // 需要某些檔案的內容時才向 Python 要；已讀過的不會重讀
   async function ensureLoaded(files) {
     const todo = files.filter((f) => f.info.lazy); if (!todo.length) return 0;
     let n = 0, fail = 0;
     for (const f of todo) {
-      n++; setStatus(`讀取中 ${n}/${todo.length}：${f.info.filename}`);
+      n++; setStatus(`讀取中 ${n}/${todo.length}：${f.info.filename}`); progress(n - 1, todo.length, `向 Python 讀取：${f.info.filename}`);
       f._p = f._p || (async () => {
         try {
           const res = await fetch("/api/kz?op=file&path=" + encodeURIComponent(f.info.rel), { cache: "no-store" });
           const d = await res.json(); if (!res.ok) throw new Error(d.error || res.status);
           Object.assign(f.info, d, { path: f.id, lazy: false, error: null });
+          IDB.put({ rel: f.info.rel, hash: f.hash || "", info: d, saved: Date.now() });
         } catch (e) { f.info.error = String(e.message || e); f.info.lazy = false; fail++; }
       })();
       await f._p;
     }
-    ensureSelections(false); refreshStatus();
+    progress(null); ensureSelections(false); refreshStatus(); updCacheInfo();
     if (fail) toast(`${fail} 個檔案讀取失敗（見「檔案」分頁）`);
     return todo.length;
   }
@@ -199,7 +237,8 @@
     </div>
     <div class="card"><h3>雲端資料夾（Python 讀取）</h3>
       <div class="hint">讀取放在 GitHub repo 的 <code>電阻/</code> 資料夾裡的 Excel（由 Vercel 上的 Python 解析）。只支援 .xlsx／.xlsm。</div>
-      <div class="row"><button class="primary" id="btnSrv">從雲端資料夾載入</button><span class="hint" id="srvMsg"></span></div></div>
+      <div class="row"><button class="primary" id="btnSrv">從雲端資料夾載入</button><button id="btnRefresh">🔄 重新整理（清除快取）</button><span class="hint" id="srvMsg"></span></div>
+      <div class="hint" id="cacheMsg"></div></div>
     ${undated.length ? `<div class="card"><h3>沒有日期或讀取失敗的檔案（${undated.length}）</h3><div class="hint">讀取失敗的無法補日期。沒日期的請手動選日期，才會出現在日曆、圖表裡。</div>
       <div class="tablewrap"><table><tr><th>檔案</th><th>狀態</th><th>手動日期</th></tr>${undated.map((f) => `<tr><td>${esc(f.info.path)}</td><td class="${f.info.error ? "warn" : ""}">${esc(f.info.error || "找不到日期")}</td><td>${f.info.error ? "" : `<input type="date" data-id="${esc(f.id)}" class="manual">`}</td></tr>`).join("")}</table></div></div>` : ""}
     <div class="card"><h3>已加入的檔案（${S.files.length}）</h3>
@@ -212,6 +251,8 @@
     $("#inDir").onchange = (e) => addFiles(e.target.files).then(() => (e.target.value = ""));
     $("#btnRange").onclick = openRange;
     $("#btnSrv").onclick = loadServer;
+    $("#btnRefresh").onclick = refreshServer;
+    updCacheInfo();
     $("#btnClear").onclick = () => { if (S.files.length && confirm("要清除所有已加入的檔案嗎？（取值範圍與項目設定會保留）")) { S.files = []; ensureSelections(true); refreshStatus(); render(); } };
     ["dragover", "dragenter"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
     ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));

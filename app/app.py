@@ -4,7 +4,7 @@
   /api/kz?op=list              → 檔案清單
   /api/kz?op=file&path=相對路徑  → 單一檔案的資訊
 """
-import array, bisect, json, math, os, re, statistics, string, sys
+import array, bisect, hashlib, json, math, os, re, statistics, string, sys
 import openpyxl
 from flask import Flask, jsonify, request, send_from_directory
 
@@ -421,7 +421,9 @@ def list_files():
     for n in names:
       if n.lower().endswith(EXTS) and not n.startswith(("~$", "X")):
         full = os.path.join(root, n)
-        out.append({"path": os.path.relpath(full, DATA_DIR).replace(os.sep, "/"), "size": os.path.getsize(full)})
+        with open(full, "rb") as fh:
+          digest = hashlib.md5(fh.read()).hexdigest()[:16]  # 檔案指紋：內容變了前端快取就作廢
+        out.append({"path": os.path.relpath(full, DATA_DIR).replace(os.sep, "/"), "size": os.path.getsize(full), "hash": digest})
   out.sort(key=lambda x: x["path"].lower())
   return out
 

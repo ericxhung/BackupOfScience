@@ -57,13 +57,13 @@
     "var_refs": "534.04, 540.47, 576.36, 585.14, 587.99, 594.30, 597.27, 602.71, 606.92, 609.39, 613.97, 621.39, 626.22, 630.43, 633.27, 640.32, 650.84, 653.69, 660.62, 668.66, 672.49",
     "var_refsrc": "base",
     "var_bsens": 6.0,
-    "var_isneon": true,
+    "var_isneon": false,
     "var_use_align": false,
-    "var_pixel": false
+    "var_pixel": true
   },
   "dirs": {
-    "photo": "C:/Users/User/Documents/科資/光譜/2026_12_21",
+    "photo": "C:/Users/User/Documents/科資/光譜/2026_12_22",
     "ref": "C:/Users/User/Documents/科資/光譜",
-    "out": "C:/Users/User/Documents/科資/光譜/2026_12_21"
+    "out": "D:/"
   }
 }
